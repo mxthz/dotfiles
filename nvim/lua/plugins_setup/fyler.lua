@@ -44,6 +44,11 @@ require("fyler").setup({
 	integrations = {
 		icon = "nvim_web_devicons",
 	},
+	ui = {
+		hidden_items = {
+			switches = {}, -- Show dotfiles by default (the g. mapping below re-adds the switch)
+		},
+	},
 	extensions = {
 		git = {
 			enabled = true,
@@ -142,6 +147,15 @@ require("fyler").setup({
 			["="] = { action = "visit", desc = "Go to root directory" },
 			["."] = { action = "visit", args = { cursor = true }, desc = "Enter directory under cursor" },
 			["<BS>"] = { action = "shrink", args = { parent = true }, desc = "Collapse parent directory" },
+			["g."] = {
+				-- Built-in toggle only flips switches already listed, so with none listed it'd be a no-op
+				action = function(self)
+					local switches = self.cache.ui.hidden_items.switches
+					switches.dotfiles = not switches.dotfiles
+					self:refresh()
+				end,
+				desc = "Toggle dotfiles",
+			},
 		},
 	},
 })
