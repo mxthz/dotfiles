@@ -160,6 +160,33 @@ require("fyler").setup({
 	},
 })
 
+-- Open the tree on launch, keeping focus on the editor window
+vim.api.nvim_create_autocmd("VimEnter", {
+	callback = function()
+		-- `nvim <dir>` is already handled by use_as_default_explorer; skip piped input, diffs and git messages
+		local arg = vim.fn.argv(0)
+		if vim.g.read_from_stdin or vim.o.diff or (arg ~= "" and vim.fn.isdirectory(arg) == 1) then
+			return
+		end
+		if vim.tbl_contains({ "gitcommit", "gitrebase" }, vim.bo.filetype) then
+			return
+		end
+
+		local cur_win = vim.api.nvim_get_current_win()
+		require("fyler").open()
+		vim.schedule(function()
+			if vim.api.nvim_win_is_valid(cur_win) then
+				vim.api.nvim_set_current_win(cur_win)
+			end
+		end)
+	end,
+})
+vim.api.nvim_create_autocmd("StdinReadPre", {
+	callback = function()
+		vim.g.read_from_stdin = true
+	end,
+})
+
 -- Quit NeoVim when fyler is the last remaining window
 vim.api.nvim_create_autocmd("WinClosed", {
 	callback = function()
