@@ -160,7 +160,7 @@ require("fyler").setup({
 	},
 })
 
--- Open the tree on launch, keeping focus on the editor window
+-- Open the tree on launch: focused when launched on a folder, editor keeps focus when launched on a file
 vim.api.nvim_create_autocmd("VimEnter", {
 	callback = function()
 		-- `nvim <dir>` is already handled by use_as_default_explorer; skip piped input, diffs and git messages
@@ -174,6 +174,9 @@ vim.api.nvim_create_autocmd("VimEnter", {
 
 		local cur_win = vim.api.nvim_get_current_win()
 		require("fyler").open()
+		if arg == "" then
+			return -- Plain `nvim` opens the cwd folder, so stay in the tree
+		end
 		vim.schedule(function()
 			if vim.api.nvim_win_is_valid(cur_win) then
 				vim.api.nvim_set_current_win(cur_win)
