@@ -56,7 +56,7 @@ pathadd "$ANDROID_HOME/platform-tools"
 
 # Flutter (lazy loading approach)
 flutter_init() {
-  pathadd "$HOME/dev/flutter/bin"
+  pathadd "$HOME/sdks/flutter/bin"  # symlink to the current Flutter (ln -sfn ~/sdks/flutter-X.Y.Z ~/sdks/flutter)
   pathadd "$HOME/dev/flutter/.pub-cache/bin"
   pathadd "$HOME/.pub-cache/bin"
 }
@@ -137,3 +137,9 @@ if [[ -n "$TMUX" && -n "$GHOSTTY_RESOURCES_DIR" ]]; then
   # Claude Code clamps to 256 colors under tmux unless told the terminal does truecolor.
   export CLAUDE_CODE_TMUX_TRUECOLOR=1
 fi
+
+# Claude Code native install
+export PATH="$HOME/.local/bin:$PATH"
+
+# Flutter 3.50 before Homebrew's flutter
+export PATH="$HOME/sdks/flutter/bin:$PATH"
