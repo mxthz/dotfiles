@@ -1,21 +1,22 @@
 local gitsigns = require('gitsigns')
 
 gitsigns.setup({
+  -- VSCode-style gutter: thin bars for add/change, triangles for deletions
   signs = {
-    add          = { text = '┃' },
-    change       = { text = '┃' },
-    delete       = { text = '_' },
-    topdelete    = { text = '‾' },
-    changedelete = { text = '~' },
-    untracked    = { text = '┆' },
+    add          = { text = '▎' },
+    change       = { text = '▎' },
+    delete       = { text = '▸' },
+    topdelete    = { text = '▸' },
+    changedelete = { text = '▎' },
+    untracked    = { text = '▎' },
   },
   signs_staged = {
-    add          = { text = '┃' },
-    change       = { text = '┃' },
-    delete       = { text = '_' },
-    topdelete    = { text = '‾' },
-    changedelete = { text = '~' },
-    untracked    = { text = '┆' },
+    add          = { text = '▎' },
+    change       = { text = '▎' },
+    delete       = { text = '▸' },
+    topdelete    = { text = '▸' },
+    changedelete = { text = '▎' },
+    untracked    = { text = '▎' },
   },
   signs_staged_enable = true,
   signcolumn = true,  -- Toggle with `:Gitsigns toggle_signs`
@@ -61,13 +62,13 @@ gitsigns.setup({
     -- Navigation
     map('n', '<Space>gn', function()
       if vim.wo.diff then return '<Space>gn' end
-      vim.schedule(function() gs.next_hunk() end)
+      vim.schedule(function() gs.nav_hunk('next') end)
       return '<Ignore>'
     end, {expr=true, desc="Next git hunk"})
 
     map('n', '<Space>gp', function()
       if vim.wo.diff then return '<Space>gp' end
-      vim.schedule(function() gs.prev_hunk() end)
+      vim.schedule(function() gs.nav_hunk('prev') end)
       return '<Ignore>'
     end, {expr=true, desc="Previous git hunk"})
 
@@ -77,16 +78,26 @@ gitsigns.setup({
     map('v', '<Space>gs', function() gs.stage_hunk {vim.fn.line('.'), vim.fn.line('v')} end, {desc="Stage hunk (visual)"})
     map('v', '<Space>gr', function() gs.reset_hunk {vim.fn.line('.'), vim.fn.line('v')} end, {desc="Reset hunk (visual)"})
     map('n', '<Space>gS', gs.stage_buffer, {desc="Stage buffer"})
-    map('n', '<Space>gu', gs.undo_stage_hunk, {desc="Undo stage hunk"})
     map('n', '<Space>gR', gs.reset_buffer, {desc="Reset buffer"})
-    map('n', '<Space>gv', gs.preview_hunk, {desc="Preview hunk"})
+    map('n', '<Space>gv', gs.preview_hunk_inline, {desc="Preview hunk inline"})
+    map('n', '<Space>gV', gs.preview_hunk, {desc="Preview hunk (popup)"})
     map('n', '<Space>gb', function() gs.blame_line{full=true} end, {desc="Blame line"})
     map('n', '<Space>gB', gs.toggle_current_line_blame, {desc="Toggle line blame"})
     map('n', '<Space>gd', gs.diffthis, {desc="Diff this"})
     map('n', '<Space>gD', function() gs.diffthis('~') end, {desc="Diff this ~"})
-    map('n', '<Space>gt', gs.toggle_deleted, {desc="Toggle deleted"})
+    map('n', '<Space>gt', gs.preview_hunk_inline, {desc="Show deleted lines inline"})
 
     -- Text object
     map({'o', 'x'}, 'ih', ':<C-U>Gitsigns select_hunk<CR>', {desc="Select hunk"})
   end
 })
+-- VSCode Dark+ gutter colors. Re-applied on ColorScheme since `:colorscheme`
+-- clears highlights and runs after this file is loaded.
+local function set_vscode_colors()
+  vim.api.nvim_set_hl(0, 'GitSignsAdd',    { fg = '#587c0c' })
+  vim.api.nvim_set_hl(0, 'GitSignsChange', { fg = '#0c7d9d' })
+  vim.api.nvim_set_hl(0, 'GitSignsDelete', { fg = '#94151b' })
+end
+
+set_vscode_colors()
+vim.api.nvim_create_autocmd('ColorScheme', { callback = set_vscode_colors })
