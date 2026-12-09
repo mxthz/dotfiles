@@ -1,10 +1,13 @@
-# Sourced by tts-start.sh, tts-play.sh, tts-control.sh and stop-speech.sh; needs CFG.
+# Sourced by tts-start.sh, tts-play.sh, tts-control.sh, stop-speech.sh and speak-text.sh; needs CFG.
 # Queue: $QDIR holds one ticket per reply (10-digit number, lowest plays first).
 # A ticket's line 1 is the player's pgid (empty until started), line 2 its work dir.
 QDIR=$CFG/tts-queue
 QLOCK=$CFG/tts-queue.lock
 # Exists while the user has paused playback (tts-control.sh pause): the whole queue stays paused, so every reply that takes its turn starts paused. Cleared by stop-speech.sh and, when the queue is empty, by tts-start.sh.
 PAUSEFILE=$QDIR/paused
+# Mic hold (tts-play.sh): MICHOLD exists while the head reply waits for the microphone to go idle; it is kept between replies while the mic stays busy, so the next reply starts held. MICOVR exists after a manual resume during a hold: the mic is then ignored until it next goes idle. Both are separate from PAUSEFILE, so a manual pause survives the mic going idle.
+MICHOLD=$QDIR/mic-held
+MICOVR=$QDIR/mic-override
 
 # mkdir lock. A lock whose owner pid is dead, or that is older than 10 s, is broken; after 3 s we proceed unlocked rather than block speech.
 tts_lock() {

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Reads text aloud on request: speak-text.sh < text. Empty or absent stdin falls back to the clipboard.
-# Toggle: when speech is already playing or queued it only stops it. Does not touch tts-history. Prints nothing; exits 1 with one stderr line when there is nothing to read.
+# Toggle: when speech is already playing or queued it only stops it; SPEAK_TEXT_NO_TOGGLE=1 skips that and always stops current speech and speaks the given text. Does not touch tts-history. Prints nothing; exits 1 with one stderr line when there is nothing to read.
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 export LC_ALL=en_US.UTF-8
 MAX=${SPEAK_TEXT_MAX:-3000}
@@ -16,7 +16,7 @@ speak_log() {
 CFG=$(dirname "$SCRIPT_DIR")
 . "$SCRIPT_DIR/tts-queue.sh"
 BUSY=
-if tts_lock; then
+if [ -z "$SPEAK_TEXT_NO_TOGGLE" ] && tts_lock; then
   tts_prune
   for _t in "$QDIR"/[0-9]*; do [ -f "$_t" ] && BUSY=1; done
   tts_unlock
@@ -45,5 +45,5 @@ TMP=$(mktemp "${TMPDIR:-/tmp}/speak-text.XXXXXX") || { echo "speak-text: cannot 
 trap 'rm -f "$TMP"' EXIT
 printf '%s\n' "$CLEAN" > "$TMP"
 "$SCRIPT_DIR/stop-speech.sh"
-"$SCRIPT_DIR/tts-start.sh" "$TMP" || { echo "speak-text: playback unavailable" >&2; exit 1; }
+TTS_SRC_SID= TTS_SRC_LABEL=selection "$SCRIPT_DIR/tts-start.sh" "$TMP" || { echo "speak-text: playback unavailable" >&2; exit 1; }
 exit 0

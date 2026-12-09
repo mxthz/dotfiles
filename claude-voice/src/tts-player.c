@@ -1,5 +1,5 @@
 // Gapless wav player. Reads wav paths (one per line) from stdin, queues them on one AudioQueue, exits after EOF once all audio has played.
-// Usage: tts-player [-v VOLUME] [-l LOGFILE] [-i ID] [-p PAUSEFILE] (starts paused when PAUSEFILE exists; SIGUSR1 pauses, SIGUSR2 resumes; the log gets timestamped lines for queued/done buffers, skipped files, AudioQueue errors and exit; same line format as tts-log). The first file fixes the format (PCM16 or float32); files of another format are skipped.
+// Usage: tts-player [-v VOLUME] [-l LOGFILE] [-i ID] [-p PAUSEFILE]... (starts paused when any PAUSEFILE exists, up to 4; SIGUSR1 pauses, SIGUSR2 resumes; the log gets timestamped lines for queued/done buffers, skipped files, AudioQueue errors and exit; same line format as tts-log). The first file fixes the format (PCM16 or float32); files of another format are skipped.
 // Build: clang -O2 -o tts-player tts-player.c -framework AudioToolbox -framework CoreFoundation
 #include <AudioToolbox/AudioToolbox.h>
 #include <pthread.h>
@@ -124,12 +124,12 @@ static void running_cb(void *u, AudioQueueRef q, AudioQueuePropertyID id) {
 }
 
 int main(int argc, char **argv) {
-  float vol = 1.0f; const char *pausefile = NULL;
+  float vol = 1.0f; const char *pausefiles[4]; int npause = 0;
   for (int i = 1; i < argc; i++)
     if (!strcmp(argv[i], "-v") && i + 1 < argc) vol = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "-l") && i + 1 < argc) logpath = argv[++i];
     else if (!strcmp(argv[i], "-i") && i + 1 < argc) logid = argv[++i];
-    else if (!strcmp(argv[i], "-p") && i + 1 < argc) pausefile = argv[++i];
+    else if (!strcmp(argv[i], "-p") && i + 1 < argc) { if (npause < 4) pausefiles[npause++] = argv[i + 1]; i++; }
   signal(SIGTERM, on_term); signal(SIGINT, on_term); signal(SIGHUP, on_term);
   signal(SIGPIPE, SIG_IGN);
   { // Mask first, then reset the disposition: a parent may start us with SIGUSR1/2 ignored to survive the exec window, and an ignored signal is discarded before sigwait can see it, so the disposition must not stay SIG_IGN. Signals dropped before this point are covered by the pausefile check below.
@@ -139,9 +139,10 @@ int main(int argc, char **argv) {
     pthread_t th;
     if (pthread_create(&th, NULL, sig_thread, NULL) == 0) pthread_detach(th);
   }
-  if (pausefile && access(pausefile, F_OK) == 0) {
+  for (int i = 0; i < npause; i++) if (access(pausefiles[i], F_OK) == 0) {
     pthread_mutex_lock(&pmu); paused = 1; pthread_mutex_unlock(&pmu);
-    logf_("paused", "start");
+    logf_("paused", "start %s", pausefiles[i]);
+    break;
   }
   logf_("start", "pid=%d vol=%g", (int)getpid(), vol);
   int lines = 0, queued = 0;

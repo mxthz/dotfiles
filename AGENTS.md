@@ -32,16 +32,16 @@ Kokoro text-to-speech for Claude Code: a Stop hook reads replies aloud (Voice ou
 - It replaces a real file with a link only if byte-identical to the repo copy, and never re-points a symlink that does not already point into the repo.
 - Copied or generated instead of linked: the two `.workflow` Services and the LaunchAgent plists (generated from `launchagent/*.template`, `@HOME@` filled in).
 - `settings.json` files stay real files; `settings-hooks.json` is merged in with jq (idempotent, backup `settings.json.bak-claude-voice`).
-- Playback control: `hooks/tts-control.sh` (status/pause/resume/toggle/stop/replay; pause = SIGUSR1/2 to `tts-player`, flag file `tts-queue/paused` keeps the whole queue paused) and the `src/KokoroBar.swift` menu bar app (LaunchAgent `com.mxthz.claude-kokoro-bar`) drive it; see README.
+- Playback control: `hooks/tts-control.sh` (status/pause/resume/toggle/stop/replay; pause = SIGUSR1/2 to `tts-player`, flag file `tts-queue/paused` keeps the whole queue paused; the mic hold uses its own flag `tts-queue/mic-held`) and the `src/KokoroBar.swift` menu bar app (LaunchAgent `com.mxthz.claude-kokoro-bar`) drive it; see README.
 - Local only, never in git: built binaries, model files, `espeak-ng-data`, the Kokoros clone, logs, `tts-history`, `tts-queue`, `tts-voice-turn`.
 - Hooks derive their state dir from `$0` (`~/.claude-pro`); they do not resolve symlinks. Keep it that way.
 - Edit hook scripts atomically: write a temp copy, then `mv` it over. Never edit in place: `sh` reads running scripts incrementally, and editing through a symlink in place has the same effect on a reply that is playing. In the repo, write to a temp file in the same directory and `mv`.
 - Tests must be silent and must not touch live speech: `TTS_PLAYER_VOL=0.0001`, scratch `TTS_DIR`, `TTS_PLAYBACK_LOG`, `TTS_HISTORY_DIR`, `TTS_FLAG_DIR`, `TTS_USER_SETTINGS`, `TTS_MIC_EVENTS`. The queue (`~/.claude-pro/tts-queue`) is not overridable and is shared with live playback, and `stop-speech.sh` stops all of it, so do not run it while a real reply may be speaking. `tts-control.sh` pause/resume/stop and the pause flag (`tts-queue/paused`) are live state too: tests must not touch them. A ticketed `tts-play.sh` test starts paused while the user has paused live playback.
-- The source of the `mic-running` helper is lost (only the binary existed, not in the repo). Do not invent a replacement unless asked.
+- Mic hold (README "Mic hold"): `tts-play.sh` runs `src/mic-watch` per reply and keeps the flag `tts-queue/mic-held` (and `mic-override` after a manual resume) under the queue lock, separate from `tts-queue/paused`. Those flags are live state too: tests use a fake `TTS_MIC_WATCH_BIN` and must not create them in the live queue. The old `mic-running` helper (source lost) is no longer used.
 
 ## Verifying changes
 - `sh -n` on POSIX scripts, `bash -n install.sh claude-voice/install.sh`.
-- `swiftc -typecheck claude-voice/src/KokoroBar.swift`; build C sources with `clang -Wall -Wextra -O2` (no warnings).
+- `swiftc -typecheck claude-voice/src/KokoroBar.swift`. KokoroBar is built to a `.new` file, signed with `codesign -f -s - -i com.mxthz.KokoroBar` (default cdhash requirement, do not add `-r=`) and then moved over the binary; `claude-voice/install.sh` does this. Every rebuild drops the Accessibility grant: remove and re-add `~/.claude-pro/tts/bin/KokoroBar` in System Settings. Build C sources with `clang -Wall -Wextra -O2` (no warnings).
 - `plutil -lint` on plists and workflow files; `jq . claude-voice/settings-hooks.json`.
 - Dry-run the installer in a scratch HOME, never against the live one:
   `HOME=$(mktemp -d) CLAUDE_VOICE_SKIP_NET=1 CLAUDE_VOICE_SKIP_LAUNCHD=1 CLAUDE_VOICE_SKIP_SERVICES=1 bash claude-voice/install.sh`, run it twice and check the second run changes nothing.

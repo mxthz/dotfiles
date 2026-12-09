@@ -1,12 +1,18 @@
 #!/bin/sh
 # Playback control for the Kokoro read-aloud queue (used by the KokoroBar menu bar app, usable by hand).
 # Usage: tts-control.sh status|pause|resume|toggle|stop|replay [ID|N]|list
-#   status   prints idle, playing or paused (idle = no live ticket in tts-queue/)
+#   status   prints idle, playing, paused or held (idle = no live ticket in tts-queue/; held = waiting for the microphone to go idle,
+#            see the mic hold in tts-play.sh; paused wins over held). While not idle it adds a TAB and the source label of the head reply
+#            (project or session words, "selection", "replay"; no TAB when it has none): callers compare the first field
 #   pause    pauses the player of the reply at the head of the queue (SIGUSR1 to tts-player) and keeps the whole queue paused:
-#            the flag file tts-queue/paused makes every later reply start paused too, until resume or stop
-#   resume   clears the flag and resumes the current player (SIGUSR2)
-#   toggle   paused -> resume, playing -> pause, idle -> replay
-#   stop     stop-speech.sh (stops everything, clears the queue and the pause flag)
+#            the flag file tts-queue/paused makes every later reply start paused too, until resume or stop. Also works while held:
+#            the reply then stays paused after the mic goes idle
+#   resume   paused: clears the flag and resumes the current player (SIGUSR2); if the mic hold is also on, only the pause is cleared
+#            and the state becomes held. held: ends the hold and ignores the processes recording now (their pids go to
+#            tts-queue/mic-override) until the mic goes idle, so an always-on mic (a call) cannot keep speech held; a process that
+#            starts recording later (dictation during the call) holds again until it has stopped
+#   toggle   paused or held -> resume, playing -> pause, idle -> replay
+#   stop     stop-speech.sh (stops everything, clears the queue, the pause flag and the mic hold flags mic-held and mic-override)
 #   replay   stops current speech, then speaks a tts-history entry again: the newest, or the one given as a 10-digit id or as
 #            an index (1 = newest, as in list order); a short number that is not a valid index is tried as an id
 #   list     history, newest first, one entry per line, tab separated: id, time (HH:MM), label (project - prompt, agent report,
@@ -33,6 +39,7 @@ state() {
   find_head
   if [ -z "$HEAD" ]; then echo idle
   elif [ -f "$PAUSEFILE" ]; then echo paused
+  elif [ -f "$MICHOLD" ]; then echo held
   else echo playing; fi
 }
 
@@ -54,11 +61,18 @@ signal_player() {
 }
 
 case $1 in
-  status) state ;;
+  status)
+    S=$(state)
+    if [ "$S" != idle ]; then
+      find_head
+      L=$(sed -n 2p "$(sed -n 2p "$HEAD" 2>/dev/null)/src" 2>/dev/null)
+      [ -n "$L" ] && S=$(printf '%s\t%s' "$S" "$L")
+    fi
+    printf '%s\n' "$S" ;;
   pause)
     # Under the queue lock, so tts-start.sh (which clears a leftover flag when the queue is empty) cannot interleave with the head re-check and the flag creation.
     tts_lock; trap tts_unlock EXIT
-    case $(state) in playing) ;; paused) exit 0 ;; *) exit 1 ;; esac
+    case $(state) in playing|held) ;; paused) exit 0 ;; *) exit 1 ;; esac
     find_head; H0=$HEAD
     mkdir -p "$QDIR"; : > "$PAUSEFILE" || exit 1
     if ! signal_player USR1; then
@@ -67,15 +81,20 @@ case $1 in
       exit 1
     fi ;;
   resume)
-    # Unconditional while a reply is queued: the player ignores a resume when it is not paused. Under the queue lock like pause, so the two cannot interleave.
+    # Signals whenever a reply is queued (the player ignores a resume when it is not paused), except when a mic hold remains under the cleared pause. Under the queue lock like pause, so the two cannot interleave.
     tts_lock; trap tts_unlock EXIT
     find_head; [ -n "$HEAD" ] || exit 1
-    rm -f "$PAUSEFILE"
+    if [ -f "$PAUSEFILE" ]; then
+      rm -f "$PAUSEFILE"
+      [ -f "$MICHOLD" ] && exit 0
+    elif [ -f "$MICHOLD" ]; then
+      mv -f "$MICHOLD" "$MICOVR"
+    fi
     signal_player USR2 || exit 1 ;;
   toggle)
     case $(state) in
       playing) exec "$0" pause ;;
-      paused) exec "$0" resume ;;
+      paused|held) exec "$0" resume ;;
       *) exec "$0" replay ;;
     esac ;;
   stop) exec "$SCRIPT_DIR/stop-speech.sh" ;;
@@ -89,7 +108,7 @@ case $1 in
     fi
     [ -n "$PICK" ] || { echo "tts-control: no history entry to replay" >&2; exit 1; }
     "$SCRIPT_DIR/stop-speech.sh"
-    exec "$SCRIPT_DIR/tts-start.sh" "$HIST/$PICK.txt" ;;
+    exec env TTS_SRC_SID= TTS_SRC_LABEL=replay "$SCRIPT_DIR/tts-start.sh" "$HIST/$PICK.txt" ;;
   list)
     HIST=${TTS_HISTORY_DIR:-$CFG/tts-history}
     history_ids | while IFS= read -r id; do

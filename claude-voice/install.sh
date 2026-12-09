@@ -79,20 +79,26 @@ build_swift() {
     say "swiftc not found (run 'xcode-select --install'); cannot build $name" >&2
     return 2
   fi
-  swiftc -O -o "$BIN/$name.new.$$" "$SRC_DIR/src/$name.swift" && mv -f "$BIN/$name.new.$$" "$BIN/$name" || { rm -f "$BIN/$name.new.$$"; return 2; }
+  # Ad-hoc signature with a fixed identifier. The designated requirement stays the default (cdhash): an identifier-only requirement would let any binary with that identifier inherit the Accessibility grant, so the grant is deliberately dropped on every rebuild.
+  swiftc -O -o "$BIN/$name.new.$$" "$SRC_DIR/src/$name.swift" \
+    && { codesign -f -s - -i "com.mxthz.$name" "$BIN/$name.new.$$" || { say "codesign failed" >&2; false; }; } \
+    && mv -f "$BIN/$name.new.$$" "$BIN/$name" || { rm -f "$BIN/$name.new.$$"; return 2; }
   say "built $name"
 }
 set +e
 build_c tts-log
 build_c tts-player -framework AudioToolbox -framework CoreFoundation
 build_c mic-log -framework CoreAudio -framework CoreFoundation; MIC_REBUILT=$?
+build_c mic-watch -framework CoreAudio -framework CoreFoundation
 build_swift KokoroBar; BAR_REBUILT=$?
 set -e
 [ "$MIC_REBUILT" -eq 0 ] || MIC_REBUILT=
 [ "$BAR_REBUILT" -eq 0 ] || BAR_REBUILT=
 
-if [ ! -x "$BIN/mic-running" ]; then
-  say "NOTE: $BIN/mic-running is missing (its source was lost). Speech is not muted when dictation starts; everything else works."
+# ---- 2b. chime (played before each Claude reply; delete the file to regenerate, replace it to customize) ----
+if [ ! -s "$TTS/chime.wav" ]; then
+  mkdir -p "$TTS"
+  if /usr/bin/python3 -I "$SRC_DIR/hooks/tts-chime.py" "$TTS/chime.wav"; then say "generated $TTS/chime.wav"; else say "could not generate the chime (python3 failed); replies play without it" >&2; fi
 fi
 
 # ---- 3. models ------------------------------------------------------------
