@@ -21,15 +21,25 @@ SID=$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null | tr -cd '
 NOW=${TTS_NOW:-$(date +%s)}
 
 # Turns Claude Code starts itself (agent hand-back, task notification) arrive as UserPromptSubmit too; the input has no
-# origin field, so match their markers at the very start of the prompt. A user message that merely mentions them
-# mid-text is not matched. Such turns leave the voice flag and the last-submit time untouched.
+# origin field, so match their markers at the start of the prompt, after any leading <system-reminder> blocks and
+# whitespace Claude Code may put in front. A user message that merely mentions them mid-text is not matched.
+# Such turns leave the voice flag and the last-submit time untouched.
 PROMPT=$(printf '%s' "$INPUT" | jq -r '.prompt // empty' 2>/dev/null)
+PROMPT=$(printf '%s' "$PROMPT" | perl -0777 -pe 's/\A(?:\s+|<system-reminder>.*?<\/system-reminder>)+//s' 2>/dev/null)
 case "$PROMPT" in
-  "Another Claude session sent a message:"*"<agent-message from="*|"<task-notification>"*|"[SYSTEM NOTIFICATION - NOT USER INPUT]"*)
+  "Another Claude session sent a message:"*"<agent-message from="*|"<task-notification>"*|"[SYSTEM NOTIFICATION - NOT USER INPUT]"*|"<agent-message from="*)
     if [ -w "$(dirname "$DLOG")" ]; then
       printf '%s sid=%s claude=- since=- match=skip-nonuser\n' "$NOW" "$SID" >> "$DLOG" 2>/dev/null
     fi
     exit 0 ;;
+esac
+
+# Diagnostic: a marker deeper in the prompt that did not match means the prefix handling missed a form; keep a short sample.
+case "$PROMPT" in
+  *"<agent-message from="*|*"<task-notification>"*)
+    if [ -w "$(dirname "$DLOG")" ]; then
+      printf '%s sid=%s match=marker-not-at-start pfx=%s\n' "$NOW" "$SID" "$(printf '%s' "$PROMPT" | head -c 100 | tr '\n' ' ')" >> "$DLOG" 2>/dev/null
+    fi ;;
 esac
 
 LASTF="$FLAGS/$SID.last"
@@ -74,7 +84,10 @@ fi
 
 if [ -w "$(dirname "$DLOG")" ]; then
   [ -f "$DLOG" ] && [ "$(wc -c < "$DLOG")" -gt 65536 ] && mv "$DLOG" "$DLOG.1"
-  printf '%s sid=%s claude=%s since=%s match=%s\n' "$NOW" "$SID" "${CPID:--}" "$SINCE" "$MATCH" >> "$DLOG" 2>/dev/null
+  # TEMPORARY: log the first words of prompts classified as typed, to diagnose misclassified turns; remove once settled.
+  TPFX=
+  [ "$MATCH" = none ] && TPFX=" pfx=$(printf '%s' "$PROMPT" | head -c 60 | tr '\n' ' ')"
+  printf '%s sid=%s claude=%s since=%s match=%s%s\n' "$NOW" "$SID" "${CPID:--}" "$SINCE" "$MATCH" "$TPFX" >> "$DLOG" 2>/dev/null
 fi
 
 if [ -z "$DICTATED" ]; then
