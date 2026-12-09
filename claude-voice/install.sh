@@ -9,8 +9,8 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CFG="$HOME/.claude-pro"
 TTS="$CFG/tts"
 BIN="$TTS/bin"
-LABEL="com.mxthz.claude-mic-log"
-PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+MIC_LABEL="com.mxthz.claude-mic-log"
+BAR_LABEL="com.mxthz.claude-kokoro-bar"
 
 KOKOROS_REPO="https://github.com/lucasjinreal/Kokoros"
 KOKOROS_COMMIT="dda39518d210ba48a63782e524eaee435eab17a7"
@@ -63,15 +63,33 @@ build_c() {
     say "clang not found (run 'xcode-select --install'); cannot build $name" >&2
     return 2
   fi
-  clang -O2 -o "$BIN/$name" "$SRC_DIR/src/$name.c" "$@"
+  # Built beside the target and moved over it, so a running copy (and its page cache) is never rewritten in place.
+  clang -O2 -o "$BIN/$name.new.$$" "$SRC_DIR/src/$name.c" "$@" && mv -f "$BIN/$name.new.$$" "$BIN/$name" || { rm -f "$BIN/$name.new.$$"; return 2; }
+  say "built $name"
+}
+
+# build_swift NAME: single-file AppKit program src/NAME.swift -> $BIN/NAME (atomic swap like build_c). Returns 0 when built, 1 when up to date, 2 on failure.
+build_swift() {
+  local name="$1"
+  link_file "$SRC_DIR/src/$name.swift" "$BIN/$name.swift"
+  if [ -x "$BIN/$name" ] && [ ! "$SRC_DIR/src/$name.swift" -nt "$BIN/$name" ]; then
+    return 1
+  fi
+  if ! command -v swiftc >/dev/null 2>&1; then
+    say "swiftc not found (run 'xcode-select --install'); cannot build $name" >&2
+    return 2
+  fi
+  swiftc -O -o "$BIN/$name.new.$$" "$SRC_DIR/src/$name.swift" && mv -f "$BIN/$name.new.$$" "$BIN/$name" || { rm -f "$BIN/$name.new.$$"; return 2; }
   say "built $name"
 }
 set +e
 build_c tts-log
 build_c tts-player -framework AudioToolbox -framework CoreFoundation
 build_c mic-log -framework CoreAudio -framework CoreFoundation; MIC_REBUILT=$?
+build_swift KokoroBar; BAR_REBUILT=$?
 set -e
 [ "$MIC_REBUILT" -eq 0 ] || MIC_REBUILT=
+[ "$BAR_REBUILT" -eq 0 ] || BAR_REBUILT=
 
 if [ ! -x "$BIN/mic-running" ]; then
   say "NOTE: $BIN/mic-running is missing (its source was lost). Speech is not muted when dictation starts; everything else works."
@@ -176,22 +194,28 @@ if [ "${CLAUDE_VOICE_SKIP_SERVICES:-0}" != 1 ]; then
   if [ -n "$CHANGED" ]; then /System/Library/CoreServices/pbs -update 2>/dev/null || true; fi
 fi
 
-# ---- 7. LaunchAgent (mic-log) -----------------------------------------------
+# ---- 7. LaunchAgents (mic-log, KokoroBar menu bar app) ------------------------
+# launch_agent LABEL REBUILT BINARY: generates the plist from the template, (re)bootstraps it when it changed or is not loaded,
+# kickstarts it when the binary was rebuilt. A missing binary (failed build) is skipped.
+launch_agent() {
+  local label="$1" rebuilt="$2" bin="$3" plist="$HOME/Library/LaunchAgents/$1.plist" newplist domain="gui/$(id -u)"
+  [ -x "$bin" ] || { say "skipping $label ($bin not built)"; return; }
+  newplist="$(mktemp)"
+  sed "s#@HOME@#$HOME#g" "$SRC_DIR/launchagent/$label.plist.template" > "$newplist"
+  plutil -lint "$newplist" >/dev/null
+  if [ -f "$plist" ] && cmp -s "$newplist" "$plist" && launchctl print "$domain/$label" >/dev/null 2>&1; then
+    [ -z "$rebuilt" ] || launchctl kickstart -k "$domain/$label" >/dev/null 2>&1 || true
+  else
+    launchctl bootout "$domain/$label" >/dev/null 2>&1 || true
+    install -m 644 "$newplist" "$plist"
+    if launchctl bootstrap "$domain" "$plist"; then say "bootstrapped $label"; else say "bootstrap $label failed"; fi
+  fi
+  rm -f "$newplist"
+}
 if [ "${CLAUDE_VOICE_SKIP_LAUNCHD:-0}" != 1 ]; then
   mkdir -p "$HOME/Library/LaunchAgents"
-  NEWPLIST="$(mktemp)"
-  sed "s#@HOME@#$HOME#g" "$SRC_DIR/launchagent/$LABEL.plist.template" > "$NEWPLIST"
-  plutil -lint "$NEWPLIST" >/dev/null
-  DOMAIN="gui/$(id -u)"
-  if [ -f "$PLIST" ] && cmp -s "$NEWPLIST" "$PLIST" && launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-    [ -z "$MIC_REBUILT" ] || launchctl kickstart -k "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
-  else
-    launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
-    install -m 644 "$NEWPLIST" "$PLIST"
-    launchctl bootstrap "$DOMAIN" "$PLIST"
-    say "bootstrapped $LABEL"
-  fi
-  rm -f "$NEWPLIST"
+  launch_agent "$MIC_LABEL" "$MIC_REBUILT" "$BIN/mic-log"
+  launch_agent "$BAR_LABEL" "$BAR_REBUILT" "$BIN/KokoroBar"
 fi
 
 say "done. Manual steps (shortcuts, microphone permission) are listed in $SRC_DIR/README.md"

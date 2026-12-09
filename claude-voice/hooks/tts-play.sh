@@ -5,6 +5,8 @@
 exec >/dev/null 2>&1
 TEXTFILE=$1; VOICE=$2; WORK=$3; TICKET=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
+CFG=$(dirname "$HERE")
+. "$HERE/tts-queue.sh"
 TTS=${TTS_DIR:-$(cd "$(dirname "$0")/.." && pwd)/tts}
 KOKO=${KOKO_BIN:-$TTS/bin/koko}
 PLAYER=${TTS_PLAYER_BIN:-$TTS/bin/tts-player}
@@ -32,19 +34,25 @@ MAIN=$$
 if [ -x "$MICBIN" ]; then
   (
     trap 'kill "$M" "$P" 2>/dev/null; exit 0' TERM INT HUP
-    "$MICBIN" --watch &
-    M=$!
-    printf '%s\n' "$M" > "$WORK/mic.pid" 2>/dev/null
-    (
-      while kill -0 "$M" 2>/dev/null; do
-        kill -0 "$MAIN" 2>/dev/null || { kill "$M" 2>/dev/null; exit 0; }
-        sleep 0.1
-      done
-    ) &
-    P=$!
-    wait "$M"; RC=$?
-    kill "$P" 2>/dev/null
-    [ "$RC" -eq 0 ] || exit 0
+    while :; do
+      "$MICBIN" --watch &
+      M=$!
+      printf '%s\n' "$M" > "$WORK/mic.pid" 2>/dev/null
+      (
+        while kill -0 "$M" 2>/dev/null; do
+          kill -0 "$MAIN" 2>/dev/null || { kill "$M" 2>/dev/null; exit 0; }
+          sleep 0.1
+        done
+      ) &
+      P=$!
+      wait "$M"; RC=$?
+      kill "$P" 2>/dev/null
+      [ "$RC" -eq 0 ] || exit 0
+      # A paused queue is kept: dictating while paused must not wipe the paused replies. --watch fires once, so re-arm it (it waits for the mic to go idle first) or dictation after the resume would no longer stop speech.
+      [ -f "$PAUSEFILE" ] || break
+      tlog "mic-watcher fired while paused: queue kept, re-arming"
+      sleep 0.2
+    done
     trap "" TERM
     tlog "mic-watcher fired (input device running): calling stop-speech"
     "$HERE/stop-speech.sh"
@@ -52,8 +60,33 @@ if [ -x "$MICBIN" ]; then
   WATCH=$!
 fi
 
+# Language is decided once per reply from the whole text, so the voice never flips mid-reply. French needs clear dominance: English with a French name or quote stays English.
+# tts-voice-fr (or TTS_FR_VOICE) overrides the French voice. koko lang must be `fr`: `fr-fr` produces silence.
+FR_VOICE=${TTS_FR_VOICE:-}
+if [ -z "$FR_VOICE" ] && [ -f "$CFG/tts-voice-fr" ]; then
+  FR_VOICE=$(head -n 1 "$CFG/tts-voice-fr" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+fi
+printf '%s' "$FR_VOICE" | grep -Eq '^[a-z]{2}_[a-z]+$' || FR_VOICE=ff_siwis
+# Words, not characters: accented words count once each and at most 2 in total, so an English text with a few borrowed words (cafe, resume) is not pulled to French. Apostrophes are normalized and typographic quotes dropped so "c'est" and "j'ai" match with either apostrophe.
+# French also wins on a short reply with no English function word at all and at least 2 French points (e.g. "C'est fait.").
+# WEAK words (a plus en la du ce se ne ou mon un) are also English words or common in English text: they count as points but never suffice, so both rules also need one STRONG point (a non-weak French word or an accented word).
+FR_SCORE=$(tr '[:upper:]' '[:lower:]' < "$TEXTFILE" | LC_ALL=C sed -E "s/’|‘/'/g; s/“|”|«|»|—|–|…/ /g" | LC_ALL=C tr -c "a-z'\200-\377" '\n' | LC_ALL=C awk '
+  BEGIN {
+    n = split("le la les des une un est et je il elle vous nous pour avec dans pas que qui sur ce cette du au aux sont ont mais ou par ne se ses mon voici en a plus fait tout c'"'"'est j'"'"'ai", f, " ")
+    for (i = 1; i <= n; i++) fr[f[i]] = 1
+    n = split("a plus en la du ce se ne ou mon un", w, " ")
+    for (i = 1; i <= n; i++) weak[w[i]] = 1
+    n = split("the of and to is in that it for with are this you not be on as at by from have was but or an we they will can your i it'"'"'s i'"'"'m", e, " ")
+    for (i = 1; i <= n; i++) en[e[i]] = 1
+  }
+  { if ($0 in fr) { F++; if (!($0 in weak)) S++ } else if ($0 in en) E++; else if ($0 ~ /é|è|ê|à|ç|ù|â|î|ô|û|œ|ï|ë|ü/) A++ }
+  END { if (A > 2) A = 2; printf "%d %d %d", F + A, E, S + A }')
+FR_N=${FR_SCORE%% *}; REST=${FR_SCORE#* }; EN_N=${REST%% *}; FR_S=${REST##* }
+LANG_DET=other
+if [ "$FR_S" -ge 1 ] && { { [ "$FR_N" -ge 4 ] && [ "$FR_N" -ge $((EN_N * 3)) ]; } || { [ "$EN_N" -eq 0 ] && [ "$FR_N" -ge 2 ]; }; }; then LANG_DET=fr; VOICE=$FR_VOICE; fi
+
 case $VOICE in
-  ff_*) LAN=fr-fr ;;
+  ff_*) LAN=fr ;;
   bf_*|bm_*) LAN=en-gb ;;
   *) LAN=en-us ;;
 esac
@@ -61,8 +94,8 @@ esac
 # One sentence per line.
 sed -E 's/([.!?]+["'"'"')]*)[[:space:]]+/\1\
 /g' "$TEXTFILE" | grep -v '^[[:space:]]*$' > "$WORK/sent"
-# A long second sentence behind a short first one is cut at its first comma/semicolon/colon, so the part that plays right after sentence 1 is ready in time. Cut points are listed in $WORK/soft: their wav gets the short pause (SOFT_TAIL in tts-trim.py).
-awk -v SHORT="${TTS_SHORT_FIRST:-45}" -v LONG="${TTS_LONG_SECOND:-70}" -v MINC="${TTS_MIN_CHUNK:-20}" -v SOFT="$WORK/soft" '
+# LC_ALL=C: awk splits on bytes whatever the user's locale. A long second sentence behind a short first one is cut at its first comma/semicolon/colon, so the part that plays right after sentence 1 is ready in time. Cut points are listed in $WORK/soft: their wav gets the short pause (SOFT_TAIL in tts-trim.py).
+LC_ALL=C awk -v SHORT="${TTS_SHORT_FIRST:-45}" -v LONG="${TTS_LONG_SECOND:-70}" -v MINC="${TTS_MIN_CHUNK:-20}" -v SOFT="$WORK/soft" '
   NR == 2 && length(prev) < SHORT && length($0) > LONG && match(substr($0, MINC), /[,;:] | (and|but|which|because|while|then|so) /) {
     k = MINC - 1 + RSTART
     if (substr($0, k, 1) ~ /[,;:]/) { c1 = substr($0, 1, k); c2 = substr($0, k + 2) }
@@ -70,9 +103,9 @@ awk -v SHORT="${TTS_SHORT_FIRST:-45}" -v LONG="${TTS_LONG_SECOND:-70}" -v MINC="
     print c1; print c2; print NR > SOFT; next
   }
   { prev = $0; print }
-' "$WORK/sent" > "$WORK/lines"
+' "$WORK/sent" > "$WORK/lines.new" && mv "$WORK/lines.new" "$WORK/lines" || { rm -f "$WORK/lines.new" "$WORK/soft"; cp "$WORK/sent" "$WORK/lines"; }
 N=$(wc -l < "$WORK/lines" | tr -d ' ')
-tlog "reply start sentences=$N voice=$VOICE pid=$$ work=${WORK##*/}"
+tlog "reply start sentences=$N voice=$VOICE lang=$LAN detect=$LANG_DET fr=$FR_N en=$EN_N strong=$FR_S pid=$$ work=${WORK##*/}"
 tlog "split $(awk '{ printf "%ss%d=\"%.40s\"", (NR > 1 ? " | " : ""), NR, $0 }' "$WORK/lines")"
 
 # One synthesis job: koko, trim, publish s$1.wav. The feed loop below plays strictly in order, so jobs may finish out of order.
@@ -123,8 +156,6 @@ PROD=$!
 
 # Turn: wait until our ticket is the lowest. A vanished ticket means we were stopped; dead earlier players are pruned.
 if [ -n "$TICKET" ]; then
-  CFG=$(dirname "$HERE")
-  . "$HERE/tts-queue.sh"
   tlog "waiting for turn"
   while :; do
     [ -f "$TICKET" ] || { tlog "ticket vanished while waiting its turn: exiting"; exit 0; }
@@ -141,8 +172,11 @@ fi
 if [ -x "$PLAYER" ] && mkfifo "$WORK/fifo" 2>/dev/null; then
   # Opened read-write so neither end blocks; closing fd 3 later gives the player its EOF.
   exec 3<>"$WORK/fifo"
-  "$PLAYER" ${TTS_PLAYER_VOL:+-v "$TTS_PLAYER_VOL"} -l "$PLOG" -i "$RID" < "$WORK/fifo" 3>&- &
+  # Paused queue: the player starts paused when the pause file exists (-p), checked after it has blocked SIGUSR1/2. Until then the signals are ignored (inherited across exec) so an early one does not kill it; such a signal is lost, but pause and resume change the flag file before signalling, so the file check covers it.
+  PFLAG=; [ -n "$TICKET" ] && PFLAG=$PAUSEFILE
+  ( trap '' USR1 USR2; exec 3>&-; exec "$PLAYER" ${PFLAG:+-p "$PFLAG"} ${TTS_PLAYER_VOL:+-v "$TTS_PLAYER_VOL"} -l "$PLOG" -i "$RID" < "$WORK/fifo" ) &
   PLAYPID=$!
+  printf '%s\n' "$PLAYPID" > "$WORK/player.pid" 2>/dev/null
   tlog "player launched pid=$PLAYPID"
 else
   tlog "no tts-player (missing or mkfifo failed): afplay fallback"

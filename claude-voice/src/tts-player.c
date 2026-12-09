@@ -1,7 +1,8 @@
 // Gapless wav player. Reads wav paths (one per line) from stdin, queues them on one AudioQueue, exits after EOF once all audio has played.
-// Usage: tts-player [-v VOLUME] [-l LOGFILE] [-i ID] (the log gets timestamped lines for queued/done buffers, skipped files, AudioQueue errors and exit; same line format as tts-log). The first file fixes the format (PCM16 or float32); files of another format are skipped.
+// Usage: tts-player [-v VOLUME] [-l LOGFILE] [-i ID] [-p PAUSEFILE] (starts paused when PAUSEFILE exists; SIGUSR1 pauses, SIGUSR2 resumes; the log gets timestamped lines for queued/done buffers, skipped files, AudioQueue errors and exit; same line format as tts-log). The first file fixes the format (PCM16 or float32); files of another format are skipped.
 // Build: clang -O2 -o tts-player tts-player.c -framework AudioToolbox -framework CoreFoundation
 #include <AudioToolbox/AudioToolbox.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,6 +74,40 @@ static unsigned char *load(const char *path, size_t *len, AudioStreamBasicDescri
 
 static volatile int pending = 0;
 
+// Pause/resume. SIGUSR1/SIGUSR2 are blocked in every thread and taken by one sigwait thread, so the AudioQueue calls never run in a signal handler. pmu guards pq/paused/started with the feed loop in main: while paused, buffers keep queueing, nothing completes, so pending cannot reach 0 and the drained-restart below normally does not fire while paused. It can fire when the pause came after the audio had drained: the next buffer then restarts the queue but, paused, leaves it stopped, and do_resume starts it.
+static pthread_mutex_t pmu = PTHREAD_MUTEX_INITIALIZER;
+static AudioQueueRef pq = NULL;
+static int paused = 0, started = 0;
+static void do_pause(void) {
+  pthread_mutex_lock(&pmu);
+  if (!paused) {
+    paused = 1;
+    OSStatus e = pq ? AudioQueuePause(pq) : 0;
+    logf_("paused", "err=%d pending=%d", (int)e, pending);
+  }
+  pthread_mutex_unlock(&pmu);
+}
+static void do_resume(void) {
+  pthread_mutex_lock(&pmu);
+  if (paused) {
+    paused = 0;
+    // Before the first enqueue, or right after a drained restart, nothing is started yet: the feed loop starts the queue itself.
+    OSStatus e = (pq && started) ? AudioQueueStart(pq, NULL) : 0;
+    logf_("resumed", "err=%d pending=%d", (int)e, pending);
+  }
+  pthread_mutex_unlock(&pmu);
+}
+static void *sig_thread(void *u) {
+  (void)u;
+  sigset_t set; sigemptyset(&set); sigaddset(&set, SIGUSR1); sigaddset(&set, SIGUSR2);
+  for (;;) {
+    int s;
+    if (sigwait(&set, &s) != 0) continue;
+    if (s == SIGUSR1) do_pause(); else do_resume();
+  }
+  return NULL;
+}
+
 static void done_cb(void *u, AudioQueueRef q, AudioQueueBufferRef b) {
   (void)u;
   UInt32 bytes = b->mAudioDataByteSize;
@@ -89,17 +124,29 @@ static void running_cb(void *u, AudioQueueRef q, AudioQueuePropertyID id) {
 }
 
 int main(int argc, char **argv) {
-  float vol = 1.0f;
+  float vol = 1.0f; const char *pausefile = NULL;
   for (int i = 1; i < argc; i++)
     if (!strcmp(argv[i], "-v") && i + 1 < argc) vol = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "-l") && i + 1 < argc) logpath = argv[++i];
     else if (!strcmp(argv[i], "-i") && i + 1 < argc) logid = argv[++i];
+    else if (!strcmp(argv[i], "-p") && i + 1 < argc) pausefile = argv[++i];
   signal(SIGTERM, on_term); signal(SIGINT, on_term); signal(SIGHUP, on_term);
   signal(SIGPIPE, SIG_IGN);
+  { // Mask first, then reset the disposition: a parent may start us with SIGUSR1/2 ignored to survive the exec window, and an ignored signal is discarded before sigwait can see it, so the disposition must not stay SIG_IGN. Signals dropped before this point are covered by the pausefile check below.
+    sigset_t set; sigemptyset(&set); sigaddset(&set, SIGUSR1); sigaddset(&set, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    signal(SIGUSR1, SIG_DFL); signal(SIGUSR2, SIG_DFL);
+    pthread_t th;
+    if (pthread_create(&th, NULL, sig_thread, NULL) == 0) pthread_detach(th);
+  }
+  if (pausefile && access(pausefile, F_OK) == 0) {
+    pthread_mutex_lock(&pmu); paused = 1; pthread_mutex_unlock(&pmu);
+    logf_("paused", "start");
+  }
   logf_("start", "pid=%d vol=%g", (int)getpid(), vol);
   int lines = 0, queued = 0;
 
-  AudioQueueRef q = NULL; AudioStreamBasicDescription qf; int started = 0;
+  AudioQueueRef q = NULL; AudioStreamBasicDescription qf;
   char line[4096];
   while (fgets(line, sizeof line, stdin)) {
     line[strcspn(line, "\r\n")] = 0;
@@ -115,6 +162,7 @@ int main(int argc, char **argv) {
       AudioQueueAddPropertyListener(q, kAudioQueueProperty_IsRunning, running_cb, NULL);
       logf_("format", "rate=%.0f ch=%u bits=%u", qf.mSampleRate, (unsigned)qf.mChannelsPerFrame, (unsigned)qf.mBitsPerChannel);
       AudioQueueSetParameter(q, kAudioQueueParam_Volume, vol);
+      pthread_mutex_lock(&pmu); pq = q; pthread_mutex_unlock(&pmu);
     } else if (f.mSampleRate != qf.mSampleRate || f.mChannelsPerFrame != qf.mChannelsPerFrame ||
                f.mBitsPerChannel != qf.mBitsPerChannel || f.mFormatFlags != qf.mFormatFlags) {
       logf_("skip", "%s reason=format-mismatch", line); free(d); continue;
@@ -125,6 +173,7 @@ int main(int argc, char **argv) {
     memcpy(buf->mAudioData, d, len); buf->mAudioDataByteSize = (UInt32)len;
     free(d);
     // A queue that ran dry keeps its timeline: a buffer enqueued later is scheduled right after the last one, which is already in the past, so its first part (as long as the idle gap) is dropped. Restart the queue so the timeline begins at the new buffer.
+    pthread_mutex_lock(&pmu);
     if (started && pending == 0) {
       OSStatus re = AudioQueueStop(q, true);
       started = 0;
@@ -134,12 +183,14 @@ int main(int argc, char **argv) {
     OSStatus ee = AudioQueueEnqueueBuffer(q, buf, 0, NULL);
     queued++;
     logf_("queued", "%s bytes=%zu pending_before=%d enqueue_err=%d", line, len, before, (int)ee);
-    if (ee != noErr) { __sync_fetch_and_sub(&pending, 1); AudioQueueFreeBuffer(q, buf); continue; }
+    if (ee != noErr) { __sync_fetch_and_sub(&pending, 1); AudioQueueFreeBuffer(q, buf); pthread_mutex_unlock(&pmu); continue; }
     if (!started) {
-      OSStatus se = AudioQueueStart(q, NULL);
+      // Paused: leave the queue stopped with the buffers lined up; do_resume starts it.
+      OSStatus se = paused ? 0 : AudioQueueStart(q, NULL);
       if (se != noErr) { logf_("error", "AudioQueueStart %d exit=2", (int)se); return 2; }
       started = 1;
     }
+    pthread_mutex_unlock(&pmu);
   }
   logf_("eof", "lines=%d queued=%d pending=%d", lines, queued, pending);
   if (q) {

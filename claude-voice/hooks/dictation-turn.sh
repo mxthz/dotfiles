@@ -39,6 +39,12 @@ case "$PROMPT" in
     if [ -w "$(dirname "$DLOG")" ]; then
       printf '%s sid=%s claude=- since=- match=skip-nonuser\n' "$NOW" "$SID" >> "$DLOG" 2>/dev/null
     fi
+    # speak-reply.sh compares this time with .last to label the history entry as an agent report; the description is
+    # the <summary> of a task notification, when there is one.
+    if mkdir -p "$FLAGS" 2>/dev/null; then
+      ADESC=$(printf '%s' "$PROMPT" | perl -0777 -e 'my $t = <STDIN>; print $1 =~ s/\s+/ /gr =~ s/^ | $//gr if $t =~ m{<summary>(.*?)</summary>}s' 2>/dev/null | cut -c1-100)
+      printf '%s\t%s\n' "$NOW" "$ADESC" > "$FLAGS/$SID.agent.$$" 2>/dev/null && mv "$FLAGS/$SID.agent.$$" "$FLAGS/$SID.agent" 2>/dev/null
+    fi
     exit 0 ;;
 esac
 
@@ -57,6 +63,24 @@ case "$LAST" in *[!0-9]*|'') LAST=0 ;; esac
 SINCE=$(( NOW - DICTATION_MAX_AGE_S ))
 [ "$LAST" -gt "$SINCE" ] && SINCE=$LAST
 mkdir -p "$FLAGS" 2>/dev/null && printf '%s\n' "$NOW" > "$LASTF.$$" && mv "$LASTF.$$" "$LASTF"
+
+# Context for the "Recent" menu: speak-reply.sh copies it into the history sidecar. Prompt without the reply-mode markers,
+# one line, 120 chars; best effort only.
+CWD=$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
+# The hook input has no session title (Claude Code logs it in the transcript, which is too slow to scan here): carry over the
+# one from the previous context file; speak-reply.sh refreshes it from the transcript when it writes the history sidecar.
+TITLE=
+[ -r "$FLAGS/$SID.ctx" ] && TITLE=$(jq -r '.title // ""' "$FLAGS/$SID.ctx" 2>/dev/null)
+CTX=$(printf '%s' "$PROMPT" | TP=$TEXT_PHRASES VP=$VOICE_PHRASES perl -0777 -MEncode -e '
+  my $t = decode("UTF-8", scalar <STDIN>);
+  my $re = qr/(?<![\w\/])(?:please[\s,]+)?(?:$ENV{TP}|$ENV{VP})(?:[\s,]+please)?\z/i;
+  $t =~ s/[\s.!,?;:]+\z//;
+  while ($t =~ s/$re//) { $t =~ s/[\s.!,?;:]+\z// }
+  $t =~ s/\s+/ /g; $t =~ s/^ //;
+  binmode STDOUT, ":utf8"; print substr($t, 0, 120);' 2>/dev/null)
+jq -n -c --arg prompt "$CTX" --arg project "${CWD%/}" --arg title "$TITLE" --argjson now "$NOW" \
+  '{time: $now, project: ($project | split("/") | last // ""), title: $title, prompt: $prompt}' > "$FLAGS/$SID.ctx.$$" 2>/dev/null \
+  && mv "$FLAGS/$SID.ctx.$$" "$FLAGS/$SID.ctx" 2>/dev/null || rm -f "$FLAGS/$SID.ctx.$$" 2>/dev/null
 
 DICTATED=
 MATCH=none

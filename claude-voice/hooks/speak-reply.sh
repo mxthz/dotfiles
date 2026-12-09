@@ -46,13 +46,35 @@ TEXT=$(printf '%s\n' "$MSG" | awk '
   | tr '\n\t' '  ' | tr -s ' ' | sed -E 's/^ +//; s/ +$//' | cut -c1-1200)
 [ -n "$TEXT" ] || exit 0
 
-# History: last 10 spoken replies, newest has the highest counter.
+# History: last 10 spoken replies, newest has the highest counter. Each has a sidecar NNNNNNNNNN.json (time, project, title,
+# prompt, kind, agent) for the menu bar "Recent" list: context from dictation-turn.sh's <sid>.ctx; kind is "agent" when the
+# last non-user turn (<sid>.agent) is newer than the last user prompt (<sid>.last). Entries without a sidecar stay valid.
 HIST=${TTS_HISTORY_DIR:-$CFG/tts-history}
 if mkdir -p "$HIST"; then
   LAST=$(ls "$HIST" | grep -E '^[0-9]{10}\.txt$' | sort | tail -n 1 | sed -E 's/\.txt$//; s/^0+//')
   NEW=$(printf '%010d' $(( ${LAST:-0} + 1 )))
+  KIND=reply; ADESC=; CTX='{}'
+  if [ -n "$SID" ]; then
+    [ -r "$FLAGS/$SID.ctx" ] && CTX=$(cat "$FLAGS/$SID.ctx")
+    AT=0; UT=0
+    [ -r "$FLAGS/$SID.agent" ] && IFS=$(printf '\t') read -r AT ADESC < "$FLAGS/$SID.agent"
+    [ -r "$FLAGS/$SID.last" ] && read -r UT < "$FLAGS/$SID.last"
+    case "$AT" in *[!0-9]*|'') AT=0 ;; esac
+    case "$UT" in *[!0-9]*|'') UT=0 ;; esac
+    [ "$AT" -gt "$UT" ] && KIND=agent
+  fi
+  [ "$KIND" = agent ] || ADESC=
+  # Fresher than the title saved at prompt time: Claude Code writes the session title into the transcript after the first turn.
+  TITLE=
+  TPATH=$(printf '%s' "$INPUT" | jq -r '.transcript_path // empty')
+  [ -r "$TPATH" ] && TITLE=$(tail -c 2000000 "$TPATH" | grep -aE '"type":"(ai|custom)-title"' | tail -n 1 | jq -r '(.customTitle // .aiTitle // "") | .[0:100]')
+  # Written back so dictation-turn.sh carries it into the next prompt's context file.
+  [ -n "$TITLE" ] && [ -f "$FLAGS/$SID.ctx" ] && printf '%s' "$CTX" | jq -c --arg t "$TITLE" '.title = $t' > "$FLAGS/$SID.ctx.s$$" && mv "$FLAGS/$SID.ctx.s$$" "$FLAGS/$SID.ctx" || rm -f "$FLAGS/$SID.ctx.s$$"
+  TMPJ=$(mktemp "$HIST/.tmp.XXXXXX") && printf '%s' "$CTX" | jq -c --arg cwd "$CWD" --arg kind "$KIND" --arg agent "$ADESC" --arg title "$TITLE" --argjson now "${TTS_NOW:-$(date +%s)}" \
+    '{time: $now, project: (if $cwd != "" then ($cwd | sub("/+$"; "") | split("/") | last // "") else (.project // "") end),
+      title: (if $title != "" then $title else (.title // "") end), prompt: (.prompt // ""), kind: $kind, agent: $agent}' > "$TMPJ" && mv "$TMPJ" "$HIST/$NEW.json" || rm -f "$TMPJ"
   TMPH=$(mktemp "$HIST/.tmp.XXXXXX") && printf '%s' "$TEXT" > "$TMPH" && mv "$TMPH" "$HIST/$NEW.txt" || rm -f "$TMPH"
-  ls "$HIST" | grep -E '^[0-9]{10}\.txt$' | sort -r | tail -n +11 | while IFS= read -r old; do rm -f "$HIST/$old"; done
+  ls "$HIST" | grep -E '^[0-9]{10}\.txt$' | sort -r | tail -n +11 | while IFS= read -r old; do rm -f "$HIST/$old" "$HIST/${old%.txt}.json"; done
 fi
 
 printf '%s' "$TEXT" > "$CFG/.tts-text.$$" && "$SCRIPT_DIR/tts-start.sh" "$CFG/.tts-text.$$"

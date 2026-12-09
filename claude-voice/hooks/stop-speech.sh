@@ -38,5 +38,5 @@ for t in $(ls "$QDIR" 2>/dev/null | grep -E '^[0-9]{10}$'); do
   rm -f "$QDIR/$t"
 done
 [ -f "$PIDFILE" ] && { rm_work "$(sed -n 2p "$PIDFILE")"; rm -f "$PIDFILE"; }
-rm -f "$QDIR"/*.tmp
+rm -f "$QDIR"/*.tmp "$PAUSEFILE"
 exit 0
