@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Patch Brave browser's Local State to set origin validation markers (macOS/Android)."""
+
+import argparse
+import datetime
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+VERSION = "1.1.0"
+
+CHANNELS = {
+    "Brave-Browser": "BraveSoftware/Brave-Browser",
+    "Brave-Browser-Beta": "BraveSoftware/Brave-Browser-Beta",
+    "Brave-Browser-Nightly": "BraveSoftware/Brave-Browser-Nightly",
+    "Brave-Origin": "BraveSoftware/Brave-Origin",
+    "Brave-Origin-Beta": "BraveSoftware/Brave-Origin-Beta",
+    "Brave-Origin-Nightly": "BraveSoftware/Brave-Origin-Nightly",
+}
+
+CHANNEL_PROCESS_NAMES = {
+    "Brave-Browser": "Brave Browser",
+    "Brave-Browser-Beta": "Brave Browser Beta",
+    "Brave-Browser-Nightly": "Brave Browser Nightly",
+    "Brave-Origin": "Brave Origin",
+    "Brave-Origin-Beta": "Brave Origin Beta",
+    "Brave-Origin-Nightly": "Brave Origin Nightly",
+}
+
+ANDROID_PACKAGES = {
+    "Brave-Browser": "com.brave.browser",
+    "Brave-Browser-Beta": "com.brave.browser_beta",
+    "Brave-Browser-Nightly": "com.brave.browser_nightly",
+}
+
+ANDROID_LOCAL_STATE = "app_chrome/Local State"
+
+DEFAULT_CHANNEL = "Brave-Origin"
+DEFAULT_ANDROID_CHANNEL = "Brave-Browser-Beta"
+
+MARKER_67_VALUE = '{"credentials": {"items": {"6": "7"}}}'
+
+
+# ---------------------------------------------------------------------------
+# macOS helpers
+# ---------------------------------------------------------------------------
+
+def get_local_state_path(channel):
+    subdir = CHANNELS[channel]
+    return os.path.expanduser(f"~/Library/Application Support/{subdir}/Local State")
+
+
+def is_brave_running(channel):
+    name = CHANNEL_PROCESS_NAMES[channel]
+    result = subprocess.run(["pgrep", "-x", name], capture_output=True)
+    return result.returncode == 0
+
+
+def read_local_state(path):
+    with open(path, "r") as f:
+        return json.load(f)
+
+
+def create_backup(path):
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup = f"{path}.backup_{ts}"
+    shutil.copy2(path, backup)
+    return backup
+
+
+def atomic_write(path, content):
+    dir_path = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=dir_path, prefix=".brave-origin-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        original_mode = stat.S_IMODE(os.stat(path).st_mode)
+        os.chmod(tmp, original_mode)
+        os.rename(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Android (adb) helpers
+# ---------------------------------------------------------------------------
+
+def adb(*cmd):
+    try:
+        return subprocess.run(["adb", *cmd], capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
+
+
+def adb_check():
+    r = adb("devices")
+    if r is None or r.returncode != 0:
+        print("Error: adb not found. Install Android platform-tools.", file=sys.stderr)
+        return False
+    lines = [l for l in r.stdout.strip().splitlines()[1:] if l.strip()]
+    if not lines:
+        print("Error: No Android device connected.", file=sys.stderr)
+        return False
+    if "unauthorized" in lines[0]:
+        print("Error: Device unauthorized. Accept the USB debugging prompt.", file=sys.stderr)
+        return False
+    return True
+
+
+def adb_is_running(package):
+    r = adb("shell", "pidof", package)
+    return r.returncode == 0 and r.stdout.strip() != ""
+
+
+def adb_force_stop(package):
+    adb("shell", "am", "force-stop", package)
+
+
+def adb_has_root():
+    r = adb("shell", "whoami")
+    return r.returncode == 0 and "root" in r.stdout.strip()
+
+
+def adb_pull_local_state(package, dest):
+    remote = f"/data/data/{package}/{ANDROID_LOCAL_STATE}"
+    if adb_has_root():
+        r = adb("pull", remote, dest)
+        return r.returncode == 0
+    r = adb("shell", "run-as", package, "cat", ANDROID_LOCAL_STATE)
+    if r.returncode != 0:
+        return False
+    with open(dest, "w") as f:
+        f.write(r.stdout)
+    return True
+
+
+def adb_push_local_state(package, src):
+    remote = f"/data/data/{package}/{ANDROID_LOCAL_STATE}"
+    if adb_has_root():
+        r = adb("push", src, remote)
+        if r.returncode != 0:
+            return False
+        adb("shell", "chown", f"$(stat -c %u:%g /data/data/{package})", remote)
+        adb("shell", "chmod", "600", remote)
+        return True
+    staging = "/data/local/tmp/.brave-origin-localstate"
+    r = adb("push", src, staging)
+    if r.returncode != 0:
+        return False
+    r = adb("shell", "run-as", package, "cp", staging, ANDROID_LOCAL_STATE)
+    adb("shell", "rm", "-f", staging)
+    return r.returncode == 0
+
+
+# ---------------------------------------------------------------------------
+# Shared marker logic
+# ---------------------------------------------------------------------------
+
+def check_markers(data):
+    issues = []
+    try:
+        if data["brave"]["origin"]["purchase_validated"] is not True:
+            issues.append("brave.origin.purchase_validated is not true")
+    except (KeyError, TypeError):
+        issues.append("brave.origin.purchase_validated is missing")
+    try:
+        val = data["skus"]["state"]["67"]
+        if not isinstance(val, str):
+            issues.append('skus.state["67"] is not a string')
+        else:
+            inner = json.loads(val)
+            if inner.get("credentials", {}).get("items", {}).get("6") != "7":
+                issues.append('skus.state["67"] has wrong credentials')
+    except (KeyError, TypeError):
+        issues.append('skus.state["67"] is missing')
+    except json.JSONDecodeError:
+        issues.append('skus.state["67"] is not valid JSON')
+    return issues
+
+
+def apply_markers(data):
+    data.setdefault("brave", {}).setdefault("origin", {})["purchase_validated"] = True
+    data.setdefault("skus", {}).setdefault("state", {})["67"] = MARKER_67_VALUE
+    return data
+
+
+def print_status(issues, channel, android=False):
+    prefix = f"[android] " if android else ""
+    print(f"{prefix}Checking Local State for channel {channel}...")
+    labels = [
+        "brave.origin.purchase_validated",
+        'skus.state["67"]',
+    ]
+    for display in labels:
+        bad = any(display in i for i in issues)
+        print(f"  {display}: {'MISSING' if bad else 'OK'}")
+
+
+# ---------------------------------------------------------------------------
+# macOS commands
+# ---------------------------------------------------------------------------
+
+def cmd_check(args):
+    path = get_local_state_path(args.channel)
+    if not os.path.isfile(path):
+        print(f"Error: Local State not found for channel {args.channel}. Is Brave installed?", file=sys.stderr)
+        return 2
+    try:
+        data = read_local_state(path)
+    except json.JSONDecodeError:
+        print("Error: Local State is corrupted (invalid JSON).", file=sys.stderr)
+        return 2
+    except PermissionError:
+        print("Error: Permission denied accessing Local State.", file=sys.stderr)
+        return 2
+    issues = check_markers(data)
+    print_status(issues, args.channel)
+    if issues:
+        print(f"Status: NOT PATCHED ({len(issues)} marker{'s' if len(issues) != 1 else ''} missing)")
+        return 1
+    print("Status: PATCHED")
+    return 0
+
+
+def cmd_dry_run(args):
+    path = get_local_state_path(args.channel)
+    if not os.path.isfile(path):
+        print(f"Error: Local State not found for channel {args.channel}. Is Brave installed?", file=sys.stderr)
+        return 2
+    try:
+        data = read_local_state(path)
+    except json.JSONDecodeError:
+        print("Error: Local State is corrupted (invalid JSON).", file=sys.stderr)
+        return 2
+    except PermissionError:
+        print("Error: Permission denied accessing Local State.", file=sys.stderr)
+        return 2
+    issues = check_markers(data)
+    print_status(issues, args.channel)
+    if not issues:
+        print("All markers already present. Nothing to do.")
+        return 0
+    print(f"\nDry run: would apply {len(issues)} marker{'s' if len(issues) != 1 else ''}. No changes written.")
+    return 1
+
+
+def cmd_apply(args):
+    path = get_local_state_path(args.channel)
+    if not os.path.isfile(path):
+        print(f"Error: Local State not found for channel {args.channel}. Is Brave installed?", file=sys.stderr)
+        return 2
+    if is_brave_running(args.channel):
+        print(f"Error: Brave ({args.channel}) is running. Please close it first.", file=sys.stderr)
+        return 2
+    try:
+        data = read_local_state(path)
+    except json.JSONDecodeError:
+        print("Error: Local State is corrupted (invalid JSON).", file=sys.stderr)
+        return 2
+    except PermissionError:
+        print("Error: Permission denied accessing Local State.", file=sys.stderr)
+        return 2
+    issues = check_markers(data)
+    print_status(issues, args.channel)
+    if not issues:
+        print("All markers already present. Nothing to do.")
+        return 0
+    backup = create_backup(path)
+    print(f"Creating backup: {os.path.basename(backup)}")
+    apply_markers(data)
+    content = json.dumps(data, separators=(",", ":"), sort_keys=True)
+    print(f"Applying {len(issues)} marker{'s' if len(issues) != 1 else ''}...")
+    atomic_write(path, content)
+    print("Done. All origin markers applied.")
+    return 0
+
+
+def cmd_restore(args):
+    path = get_local_state_path(args.channel)
+    if not os.path.isfile(args.restore):
+        print(f"Error: Backup file not found: {args.restore}", file=sys.stderr)
+        return 2
+    if is_brave_running(args.channel):
+        print(f"Error: Brave ({args.channel}) is running. Please close it first.", file=sys.stderr)
+        return 2
+    dir_path = os.path.dirname(path)
+    if not os.path.isdir(dir_path):
+        print(f"Error: Channel directory not found for {args.channel}.", file=sys.stderr)
+        return 2
+    try:
+        content = open(args.restore, "r").read()
+        json.loads(content)
+    except json.JSONDecodeError:
+        print("Error: Backup file is not valid JSON.", file=sys.stderr)
+        return 2
+    except PermissionError:
+        print("Error: Permission denied reading backup file.", file=sys.stderr)
+        return 2
+    atomic_write(path, content)
+    print(f"Restored Local State from {args.restore}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Android commands
+# ---------------------------------------------------------------------------
+
+def android_resolve_channel(args):
+    channel = args.channel
+    if channel not in ANDROID_PACKAGES:
+        desktop_only = [c for c in CHANNELS if c not in ANDROID_PACKAGES]
+        if channel in desktop_only:
+            print(f"Error: {channel} is desktop-only. On Android, Origin is an upgrade within Brave Beta.", file=sys.stderr)
+            print(f"Hint: use --channel Brave-Browser-Beta (default for --android)", file=sys.stderr)
+            return None
+    return channel
+
+
+def cmd_android_check(args):
+    if not adb_check():
+        return 2
+    channel = android_resolve_channel(args)
+    if not channel:
+        return 2
+    package = ANDROID_PACKAGES[channel]
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        if not adb_pull_local_state(package, tmp_path):
+            print(f"Error: Could not read Local State for {package}. Is Brave installed? (may need root/debuggable build)", file=sys.stderr)
+            return 2
+        data = read_local_state(tmp_path)
+    except json.JSONDecodeError:
+        print("Error: Local State is corrupted (invalid JSON).", file=sys.stderr)
+        return 2
+    finally:
+        os.unlink(tmp_path)
+    issues = check_markers(data)
+    print_status(issues, channel, android=True)
+    if issues:
+        print(f"Status: NOT PATCHED ({len(issues)} marker{'s' if len(issues) != 1 else ''} missing)")
+        return 1
+    print("Status: PATCHED")
+    return 0
+
+
+def cmd_android_apply(args):
+    if not adb_check():
+        return 2
+    channel = android_resolve_channel(args)
+    if not channel:
+        return 2
+    package = ANDROID_PACKAGES[channel]
+    if adb_is_running(package):
+        print(f"Force-stopping {package}...")
+        adb_force_stop(package)
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        if not adb_pull_local_state(package, tmp_path):
+            print(f"Error: Could not read Local State for {package}. Is Brave installed? (may need root/debuggable build)", file=sys.stderr)
+            return 2
+        data = read_local_state(tmp_path)
+        issues = check_markers(data)
+        print_status(issues, channel, android=True)
+        if not issues:
+            print("All markers already present. Nothing to do.")
+            return 0
+        backup_path = tmp_path + ".backup"
+        shutil.copy2(tmp_path, backup_path)
+        print(f"Local backup: {backup_path}")
+        apply_markers(data)
+        content = json.dumps(data, separators=(",", ":"), sort_keys=True)
+        with open(tmp_path, "w") as f:
+            f.write(content)
+        print(f"Applying {len(issues)} marker{'s' if len(issues) != 1 else ''}...")
+        if not adb_push_local_state(package, tmp_path):
+            print("Error: Could not write Local State back to device.", file=sys.stderr)
+            return 2
+        print("Done. All origin markers applied.")
+        return 0
+    except json.JSONDecodeError:
+        print("Error: Local State is corrupted (invalid JSON).", file=sys.stderr)
+        return 2
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="brave-origin",
+        description="Patch Brave browser's Local State to set origin validation markers (macOS/Android).",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument("--android", action="store_true",
+                        help="target an Android device over adb (default channel: Brave-Browser-Beta)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--check", action="store_true", help="check marker status (default)")
+    group.add_argument("--dry-run", action="store_true", help="show what --apply would do without writing")
+    group.add_argument("--apply", action="store_true", help="patch Local State (creates backup first)")
+    group.add_argument("--restore", metavar="FILE", help="restore Local State from a backup file (macOS only)")
+    parser.add_argument(
+        "--channel",
+        default=None,
+        choices=sorted(CHANNELS.keys()),
+        help=f"target channel (default: {DEFAULT_CHANNEL} on macOS, {DEFAULT_ANDROID_CHANNEL} on Android)",
+    )
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.channel is None:
+        args.channel = DEFAULT_ANDROID_CHANNEL if args.android else DEFAULT_CHANNEL
+
+    if args.android:
+        if args.restore:
+            print("Error: --restore is not supported with --android.", file=sys.stderr)
+            return 2
+        if args.dry_run:
+            return cmd_android_check(args)
+        if args.apply:
+            return cmd_android_apply(args)
+        return cmd_android_check(args)
+
+    if args.restore:
+        return cmd_restore(args)
+    if args.apply:
+        return cmd_apply(args)
+    if args.dry_run:
+        return cmd_dry_run(args)
+    return cmd_check(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
