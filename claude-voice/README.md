@@ -26,6 +26,12 @@ Not stored in the repo: model files, `espeak-ng-data`, the Kokoros clone, binari
 2. Give your terminal microphone access (System Settings > Privacy & Security > Microphone) so voice dictation works. `mic-log` itself needs no permission.
 3. Select the output style with `/output-style Voice` (or `"outputStyle": "Voice"` in settings) for always-spoken replies; dictated prompts are spoken without it.
 
+## Per-message reply mode
+- A prompt ENDING with `/text`, or with "reply in text", "respond in text" or "answer in text" (an optional "please" is allowed), gets a written, silent reply even if it was dictated.
+- A prompt ENDING with `/voice`, or with "reply in voice", "reply out loud" or "read it aloud", gets a spoken reply even if it was typed.
+- Markers only count at the very end of the message. The last marker wins.
+- The phrase lists live in the `TEXT_PHRASES` / `VOICE_PHRASES` variables at the top of `hooks/dictation-turn.sh`.
+
 ## Known gaps
 - `mic-running` (stops speech as soon as the mic starts recording; `tts-play.sh` runs `mic-running --watch` and treats exit 0 as "input started", rc 2 as helper failure) is a binary whose source was lost. It is not installed; the scripts skip it when absent. To restore, reimplement it with CoreAudio (`kAudioDevicePropertyDeviceIsRunningSomewhere` on the default input device).
 - The model download URLs follow the kokoro-onnx release layout; the int8 file name is not documented in Kokoros, so check it on a first install. The script warns on a sha256 mismatch.

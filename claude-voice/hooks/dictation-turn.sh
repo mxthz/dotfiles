@@ -1,12 +1,20 @@
 #!/bin/sh
 # UserPromptSubmit hook: when the prompt was dictated (mic recorded just before submit), flag the turn so
 # speak-reply.sh reads the reply aloud, and inject the spoken-style instructions; the flag lasts until the next typed prompt.
-# Never blocks, always exits 0; prints JSON additionalContext only for dictated turns.
+# Never blocks, always exits 0; prints JSON additionalContext only for dictated or forced-voice turns.
 
 # Dictated = THIS session's claude process (or a descendant) recorded from the mic (mic-log's event log) after this
 # session's previous prompt was submitted. Overrides for tests: TTS_MIC_EVENTS (event log), TTS_NOW (epoch s),
 # TTS_PS_FILE (synthetic `ps -axo pid=,ppid=,command=` output), TTS_SELF_PID (pid to start the parent walk from).
 DICTATION_MAX_AGE_S=${DICTATION_MAX_AGE_S:-600}     # look-back cap, also used when the session has no previous submit
+
+# Per-message overrides: a prompt ENDING with one of these (perl regex alternations, matched case-insensitively as whole
+# words after trailing whitespace and . ! , ? ; : are trimmed; optional "please" before or after) forces the reply mode
+# whatever the mic did. Last marker wins. Extend the lists here.
+# A /voice at the START of a message is Claude Code's own /voice command and never reaches this hook as a prompt, so only
+# end-of-message markers are handled.
+TEXT_PHRASES=${TTS_TEXT_PHRASES:-'/text|(?:reply|respond|answer) in text'}
+VOICE_PHRASES=${TTS_VOICE_PHRASES:-'/voice|reply in voice|reply out loud|read it aloud'}
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 CFG=$(dirname "$SCRIPT_DIR")
@@ -53,9 +61,16 @@ mkdir -p "$FLAGS" 2>/dev/null && printf '%s\n' "$NOW" > "$LASTF.$$" && mv "$LAST
 DICTATED=
 MATCH=none
 CPID=
+# Forced mode (text|voice) from an end-of-prompt marker; skips mic detection.
+FORCE=$(printf '%s' "$PROMPT" | TP=$TEXT_PHRASES VP=$VOICE_PHRASES perl -0777 -e '
+  my $t = <STDIN>; $t =~ s/[\s.!,?;:]+\z//;
+  my ($tp, $vp) = ($ENV{TP}, $ENV{VP});
+  my $re = sub { my $p = shift; qr/(?<![\w\/])(?:please[\s,]+)?(?:$p)(?:[\s,]+please)?\z/i };
+  my ($mt, $mv) = ($t =~ $re->($tp) ? $-[0] : -1, $t =~ $re->($vp) ? $-[0] : -1);
+  print $mt > $mv ? "text" : $mv > $mt ? "voice" : "";' 2>/dev/null)
 # Candidate start events since the previous submit; the parent walk only runs when there are any.
 CAND=
-[ -r "$EVENTS" ] && CAND=$(tail -n 400 "$EVENTS" | awk -v s="$SINCE" -v n="$NOW" '$2 == "start" && $1 / 1000 > s && $1 / 1000 <= n + 5')
+[ -z "$FORCE" ] && [ -r "$EVENTS" ] && CAND=$(tail -n 400 "$EVENTS" | awk -v s="$SINCE" -v n="$NOW" '$2 == "start" && $1 / 1000 > s && $1 / 1000 <= n + 5')
 if [ -n "$CAND" ]; then
   # Parent walk: claude process = first ancestor whose executable is named claude; ANC = its own ancestors (terminal etc).
   psinfo() { if [ -n "$TTS_PS_FILE" ]; then awk -v p="$1" '$1 == p { print $2, $3 }' "$TTS_PS_FILE"; else ps -o ppid=,command= -p "$1" 2>/dev/null; fi; }
@@ -82,6 +97,11 @@ if [ -n "$CAND" ]; then
   fi
 fi
 
+case "$FORCE" in
+  text) MATCH=forced-text; DICTATED= ;;
+  voice) MATCH=forced-voice; DICTATED=1 ;;
+esac
+
 if [ -w "$(dirname "$DLOG")" ]; then
   [ -f "$DLOG" ] && [ "$(wc -c < "$DLOG")" -gt 65536 ] && mv "$DLOG" "$DLOG.1"
   # TEMPORARY: log the first words of prompts classified as typed, to diagnose misclassified turns; remove once settled.
@@ -97,7 +117,7 @@ fi
 
 mkdir -p "$FLAGS" 2>/dev/null && : > "$FLAGS/$SID"
 
-jq -n --arg c 'This prompt was dictated by voice, and your reply to it will be read aloud by a text-to-speech voice, so write the way you would speak to a colleague. Voice mode applies to every reply until the next message from the user, including replies to agent or task notifications.
+jq -n --arg c 'This prompt was dictated by voice, and your reply to it will be read aloud by a text-to-speech voice, so write the way you would speak to a colleague. Voice mode applies to every reply until the next message from the user, including replies to agent or task notifications. A trailing /voice, or a spoken phrase like "reply in voice" or "read it aloud", is a mode marker, not part of the request.
 
 - Answer in one to four short sentences unless the user explicitly asks for more detail.
 - Plain text only. No markdown, no headings, no bold or italics, no code blocks, no tables, no bullet or numbered lists, no emojis, no links.
