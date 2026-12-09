@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "~/.claude-pro/hooks/speak-reply.sh" }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "~/.claude-pro/hooks/dictation-turn.sh", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}

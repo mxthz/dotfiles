@@ -1,0 +1,98 @@
+#!/bin/sh
+# UserPromptSubmit hook: when the prompt was dictated (mic recorded just before submit), flag the turn so
+# speak-reply.sh reads the reply aloud, and inject the spoken-style instructions; the flag lasts until the next typed prompt.
+# Never blocks, always exits 0; prints JSON additionalContext only for dictated turns.
+
+# Dictated = THIS session's claude process (or a descendant) recorded from the mic (mic-log's event log) after this
+# session's previous prompt was submitted. Overrides for tests: TTS_MIC_EVENTS (event log), TTS_NOW (epoch s),
+# TTS_PS_FILE (synthetic `ps -axo pid=,ppid=,command=` output), TTS_SELF_PID (pid to start the parent walk from).
+DICTATION_MAX_AGE_S=${DICTATION_MAX_AGE_S:-600}     # look-back cap, also used when the session has no previous submit
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+CFG=$(dirname "$SCRIPT_DIR")
+EVENTS=${TTS_MIC_EVENTS:-$CFG/tts/mic-events.log}
+FLAGS=${TTS_FLAG_DIR:-$CFG/tts-voice-turn}
+DLOG=${TTS_DICTATION_LOG:-$CFG/tts/dictation-turn.log}
+
+INPUT=$(cat)
+SID=$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-')
+[ -n "$SID" ] || exit 0
+
+NOW=${TTS_NOW:-$(date +%s)}
+
+# Turns Claude Code starts itself (agent hand-back, task notification) arrive as UserPromptSubmit too; the input has no
+# origin field, so match their markers at the very start of the prompt. A user message that merely mentions them
+# mid-text is not matched. Such turns leave the voice flag and the last-submit time untouched.
+PROMPT=$(printf '%s' "$INPUT" | jq -r '.prompt // empty' 2>/dev/null)
+case "$PROMPT" in
+  "Another Claude session sent a message:"*"<agent-message from="*|"<task-notification>"*|"[SYSTEM NOTIFICATION - NOT USER INPUT]"*)
+    if [ -w "$(dirname "$DLOG")" ]; then
+      printf '%s sid=%s claude=- since=- match=skip-nonuser\n' "$NOW" "$SID" >> "$DLOG" 2>/dev/null
+    fi
+    exit 0 ;;
+esac
+
+LASTF="$FLAGS/$SID.last"
+LAST=0
+[ -r "$LASTF" ] && read -r LAST < "$LASTF"
+case "$LAST" in *[!0-9]*|'') LAST=0 ;; esac
+SINCE=$(( NOW - DICTATION_MAX_AGE_S ))
+[ "$LAST" -gt "$SINCE" ] && SINCE=$LAST
+mkdir -p "$FLAGS" 2>/dev/null && printf '%s\n' "$NOW" > "$LASTF.$$" && mv "$LASTF.$$" "$LASTF"
+
+DICTATED=
+MATCH=none
+CPID=
+# Candidate start events since the previous submit; the parent walk only runs when there are any.
+CAND=
+[ -r "$EVENTS" ] && CAND=$(tail -n 400 "$EVENTS" | awk -v s="$SINCE" -v n="$NOW" '$2 == "start" && $1 / 1000 > s && $1 / 1000 <= n + 5')
+if [ -n "$CAND" ]; then
+  # Parent walk: claude process = first ancestor whose executable is named claude; ANC = its own ancestors (terminal etc).
+  psinfo() { if [ -n "$TTS_PS_FILE" ]; then awk -v p="$1" '$1 == p { print $2, $3 }' "$TTS_PS_FILE"; else ps -o ppid=,command= -p "$1" 2>/dev/null; fi; }
+  P=${TTS_SELF_PID:-$$}; ANC=,; i=0
+  while [ "$P" -gt 1 ] 2>/dev/null && [ $i -lt 40 ]; do
+    i=$((i + 1))
+    set -- $(psinfo "$P")
+    [ -n "$1" ] || break
+    if [ -z "$CPID" ]; then
+      case "${2##*/}" in claude) CPID=$P ;; esac
+    else
+      ANC="$ANC$P,"
+    fi
+    P=$1
+  done
+  if [ -n "$CPID" ]; then
+    # exact pid or event ancestor chain hit = this session; an event pid that is an ancestor of claude with a ghostty
+    # bundle = terminal-level attribution (fallback, other tabs of the same terminal could match too).
+    MATCH=$(printf '%s\n' "$CAND" | awk -v cp="$CPID" -v anc="$ANC" '
+      { if ($3 == cp || index("," $5 ",", "," cp ",")) { print "pid"; found = 1; exit }
+        if (index(anc, "," $3 ",") && tolower($4) ~ /ghostty/) term = 1 }
+      END { if (!found) print (term ? "terminal" : "none") }')
+    [ "$MATCH" = none ] || DICTATED=1
+  fi
+fi
+
+if [ -w "$(dirname "$DLOG")" ]; then
+  [ -f "$DLOG" ] && [ "$(wc -c < "$DLOG")" -gt 65536 ] && mv "$DLOG" "$DLOG.1"
+  printf '%s sid=%s claude=%s since=%s match=%s\n' "$NOW" "$SID" "${CPID:--}" "$SINCE" "$MATCH" >> "$DLOG" 2>/dev/null
+fi
+
+if [ -z "$DICTATED" ]; then
+  rm -f "$FLAGS/$SID" 2>/dev/null
+  exit 0
+fi
+
+mkdir -p "$FLAGS" 2>/dev/null && : > "$FLAGS/$SID"
+
+jq -n --arg c 'This prompt was dictated by voice, and your reply to it will be read aloud by a text-to-speech voice, so write the way you would speak to a colleague. Voice mode applies to every reply until the next message from the user, including replies to agent or task notifications.
+
+- Answer in one to four short sentences unless the user explicitly asks for more detail.
+- Plain text only. No markdown, no headings, no bold or italics, no code blocks, no tables, no bullet or numbered lists, no emojis, no links.
+- If you need to list things, put them in a flowing sentence ("first, then, finally").
+- Never read out file paths, commands, hashes, or code character by character. Refer to files by their plain name ("the settings file", "the user service") and describe what code does in words.
+- When you changed code, say what changed and why in words, and mention whether tests or the build passed.
+- Lead with the result. Skip preambles, recaps, and sign-offs.
+- If something failed or you need a decision, say so clearly and briefly.
+- Write numbers and abbreviations so they sound natural when spoken.
+- Keep doing the engineering work as thoroughly as usual; only the final reply is short.' '{hookSpecificOutput:{hookEventName:"UserPromptSubmit",additionalContext:$c}}' 2>/dev/null
+exit 0

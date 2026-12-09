@@ -47,6 +47,11 @@ else
   echo "Homebrew not found; skipping 'brew bundle'. Install it from https://brew.sh first."
 fi
 
+if [ "${SKIP_CLAUDE_VOICE:-0}" != 1 ]; then
+  echo "Installing Claude Code voice setup (set SKIP_CLAUDE_VOICE=1 to skip)..."
+  bash "$DOTFILES_DIR/claude-voice/install.sh" || echo "claude-voice install failed; re-run claude-voice/install.sh after fixing the error above."
+fi
+
 echo "Installing tmux plugins..."
 tmux kill-server 2>/dev/null || true
 "$HOME/.tmux/plugins/tpm/bin/install_plugins"
