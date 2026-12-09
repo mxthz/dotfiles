@@ -104,10 +104,7 @@ esac
 
 if [ -w "$(dirname "$DLOG")" ]; then
   [ -f "$DLOG" ] && [ "$(wc -c < "$DLOG")" -gt 65536 ] && mv "$DLOG" "$DLOG.1"
-  # TEMPORARY: log the first words of prompts classified as typed, to diagnose misclassified turns; remove once settled.
-  TPFX=
-  [ "$MATCH" = none ] && TPFX=" pfx=$(printf '%s' "$PROMPT" | head -c 60 | tr '\n' ' ')"
-  printf '%s sid=%s claude=%s since=%s match=%s%s\n' "$NOW" "$SID" "${CPID:--}" "$SINCE" "$MATCH" "$TPFX" >> "$DLOG" 2>/dev/null
+  printf '%s sid=%s claude=%s since=%s match=%s\n' "$NOW" "$SID" "${CPID:--}" "$SINCE" "$MATCH" >> "$DLOG" 2>/dev/null
 fi
 
 if [ -z "$DICTATED" ]; then
