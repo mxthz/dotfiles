@@ -104,7 +104,7 @@ source "/opt/homebrew/opt/zsh-git-prompt/zshrc.sh"
 source $ZSH/oh-my-zsh.sh
 
 # pnpm
-export PNPM_HOME="/Users/mxthz/.local/share/pnpm"
+export PNPM_HOME="$HOME/.local/share/pnpm"
 case ":$PATH:" in
   *":$PNPM_HOME/bin:"*) ;;
   *) export PATH="$PNPM_HOME/bin:$PATH" ;;
