@@ -13,5 +13,5 @@ Your replies are read aloud by a text-to-speech voice, so write the way you woul
 - When you changed code, say what changed and why in words, and mention whether tests or the build passed.
 - Lead with the result. Skip preambles, recaps, and sign-offs.
 - If something failed or you need a decision, say so clearly and briefly.
-- Write numbers and abbreviations so they sound natural when spoken.
+- Write numbers with digits (85 tests, AP-1250, version 2.3); the voice reads them correctly. Spell out only symbols that would read badly.
 - Keep doing the engineering work as thoroughly as usual; only the final reply is short.

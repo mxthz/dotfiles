@@ -38,54 +38,12 @@ trap 'RC=$?; sid_touch; kill_ann; [ -z "$ENDED" ] && tlog "end reason=exit-trap 
 
 MAIN=$$
 WATCH=
-# Language is decided once per reply from the whole text, so the voice never flips mid-reply. French needs clear dominance: English with a French name or quote stays English.
-# tts-voice-fr (or TTS_FR_VOICE) overrides the French voice. koko lang must be `fr`: `fr-fr` produces silence.
-FR_VOICE=${TTS_FR_VOICE:-}
-if [ -z "$FR_VOICE" ] && [ -f "$CFG/tts-voice-fr" ]; then
-  FR_VOICE=$(head -n 1 "$CFG/tts-voice-fr" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
-fi
-printf '%s' "$FR_VOICE" | grep -Eq '^[a-z]{2}_[a-z]+$' || FR_VOICE=ff_siwis
-# Words, not characters. Code is dropped first (fenced blocks, inline backtick spans), then chunks that are identifiers or paths (an inner - / _ . as in le-module, src/la/du.c, v1.2) and flags (--en), so code does not score. Elisions (c' j' l' qu' n' m' d' s', both apostrophes) count as one strong French word each. U+00A0 and U+202F count as spaces; uppercase accented letters are lowercased explicitly because tr does not do it under LC_ALL=C.
-# Points: F = French words + accented words (accents at most 2 in total, so borrowed words like cafe or resume cannot pull an English text over). S = strong French words only (accents do not count). N = token count.
-# WEAK words (a plus en la du ce se ne ou mon un de mal souci peux) are also English words or common in English text: they score but are never strong. Both rules below need S >= 1:
-#   F >= 4 and F >= 3 * English count; or English count 0 and (F >= 3, or F >= 2 covering at least half of the tokens, or a single token): "C'est fait.", "Le test passe.", "Pas de souci.", "Pas mal." are French; "Des Moines." and "Le Monde article summarised." (one French-looking word among names or English) stay English.
-NB=$(printf '\302\240'); NNB=$(printf '\342\200\257')
-FR_SCORE=$(LC_ALL=C awk '
-  inf { if (index($0, "```")) inf = 0; next }
-  { gsub(/```[^`]*```/, " "); p = index($0, "```"); if (p) { $0 = substr($0, 1, p - 1); inf = 1 }; print }' "$TEXTFILE" \
-  | LC_ALL=C sed -E 's/`[^`]*`/ /g' \
-  | tr '[:upper:]' '[:lower:]' \
-  | LC_ALL=C sed -E "s/’|‘/'/g; s/“|”|«|»|—|–|…/ /g; s/$NB|$NNB/ /g; s/À/à/g; s/Â/â/g; s/Ä/ä/g; s/Ç/ç/g; s/È/è/g; s/É/é/g; s/Ê/ê/g; s/Ë/ë/g; s/Î/î/g; s/Ï/ï/g; s/Ô/ô/g; s/Ö/ö/g; s/Ù/ù/g; s/Û/û/g; s/Ü/ü/g; s/Œ/œ/g" \
-  | LC_ALL=C awk '
-  { for (i = 1; i <= NF; i++) { c = $i; gsub(/^[^a-z0-9\200-\377-]+|[^a-z0-9\200-\377]+$/, "", c); if (c ~ /^-/ || c ~ /[^-\/_.][-\/_.]+[^-\/_.]/) continue; print c } }' | LC_ALL=C tr -c "a-z'\200-\377" '\n' | LC_ALL=C awk '
-  BEGIN {
-    n = split("le la les des une un est et je il elle vous nous pour avec dans pas que qui sur ce cette du au aux sont ont mais ou par ne se ses mon voici en a plus fait tout oui merci bon voilà c'"'"'est j'"'"'ai ça à très déjà bien bonne tu toi moi aussi être été encore passe marche de mal souci peux", f, " ")
-    for (i = 1; i <= n; i++) fr[f[i]] = 1
-    n = split("a plus en la du ce se ne ou mon un de mal souci peux", w, " ")
-    for (i = 1; i <= n; i++) weak[w[i]] = 1
-    n = split("the of and to is in that it for with are this you not be on as at by from have was but or an we they will can your i it'"'"'s i'"'"'m", e, " ")
-    for (i = 1; i <= n; i++) en[e[i]] = 1
-  }
-  { t = $0; gsub(/^'"'"'+|'"'"'+$/, "", t); if (t == "") next; N++
-    if (t in fr) { F++; if (!(t in weak)) S++ }
-    else if (t in en) E++
-    else if (t != "c'"'"'mon" && t != "d'"'"'oh" && match(t, /^(c|j|l|qu|n|m|d|s)'"'"'/) && length(t) > RLENGTH) {
-      F++; S++; r = substr(t, RLENGTH + 1)
-      if (r in fr) { F++; if (!(r in weak)) S++ } else if (r in en) E++
-    }
-    else if (t ~ /é|è|ê|à|ç|ù|â|î|ô|û|œ|ï|ë|ü/) A++ }
-  END { if (A > 2) A = 2; printf "%d %d %d %d", F + A, E, S, N }')
-FR_N=${FR_SCORE%% *}; REST=${FR_SCORE#* }; EN_N=${REST%% *}; REST=${REST#* }; FR_S=${REST%% *}; TOK_N=${REST##* }
-LANG_DET=other
-if [ "$FR_S" -ge 1 ] && { { [ "$FR_N" -ge 4 ] && [ "$FR_N" -ge $((EN_N * 3)) ]; } || { [ "$EN_N" -eq 0 ] && { [ "$FR_N" -ge 3 ] || { [ "$FR_N" -ge 2 ] && [ $((FR_N * 2)) -ge "$TOK_N" ]; } || [ "$TOK_N" -le 1 ]; }; }; }; then LANG_DET=fr; VOICE=$FR_VOICE; fi
-
 case $VOICE in
-  ff_*) LAN=fr ;;
   bf_*|bm_*) LAN=en-gb ;;
   *) LAN=en-us ;;
 esac
 
-# Announcement ("From <label>." / "De <label>."): only Claude replies (with a session id) and a label; only when last-sid exists, names another session, and is at most TTS_ANNOUNCE_GAP seconds old (default 600). Off with TTS_ANNOUNCE=0 or the file tts-announce-off.
+# Announcement ("From <label>."): only Claude replies (with a session id) and a label; only when last-sid exists, names another session, and is at most TTS_ANNOUNCE_GAP seconds old (default 600). Off with TTS_ANNOUNCE=0 or the file tts-announce-off.
 ANN_GAP=${TTS_ANNOUNCE_GAP:-600}
 ann_enabled() { [ -n "$SRC_SID" ] && [ -n "$SRC_LABEL" ] && [ "${TTS_ANNOUNCE:-1}" != 0 ] && [ ! -e "$CFG/tts-announce-off" ]; }
 ann_wanted() {
@@ -93,11 +51,14 @@ ann_wanted() {
     && [ $(( $(date +%s) - $(stat -f %m "$LASTSID" 2>/dev/null || echo 0) )) -le "$ANN_GAP" ]
 }
 SPOKEN=$(printf '%s' "$SRC_LABEL" | tr '_-' '  ' | tr -s ' ')
-if [ "$LANG_DET" = fr ]; then ANN="De $SPOKEN."; else ANN="From $SPOKEN."; fi
+ANN="From $SPOKEN."
 
+# Pronunciation fixes (MR, ...) apply only to the text sent to koko; history keeps the original text. If perl fails, the original text is used.
 # One sentence per line.
+LEXIN=$TEXTFILE
+/usr/bin/perl "$HERE/tts-lexicon.pl" "${TTS_LEXICON:-$CFG/tts-lexicon}" < "$TEXTFILE" > "$WORK/lex" 2>/dev/null && LEXIN=$WORK/lex
 sed -E 's/([.!?]+["'"'"')]*)[[:space:]]+/\1\
-/g' "$TEXTFILE" | grep -v '^[[:space:]]*$' > "$WORK/sent"
+/g' "$LEXIN" | grep -v '^[[:space:]]*$' > "$WORK/sent"
 # LC_ALL=C: awk splits on bytes whatever the user's locale. A long second sentence behind a short first one is cut at its first comma/semicolon/colon, so the part that plays right after sentence 1 is ready in time. Cut points are listed in $WORK/soft: their wav gets the short pause (SOFT_TAIL in tts-trim.py).
 LC_ALL=C awk -v SHORT="${TTS_SHORT_FIRST:-45}" -v LONG="${TTS_LONG_SECOND:-70}" -v MINC="${TTS_MIN_CHUNK:-20}" -v SOFT="$WORK/soft" '
   NR == 2 && length(prev) < SHORT && length($0) > LONG && match(substr($0, MINC), /[,;:] | (and|but|which|because|while|then|so) /) {
@@ -109,7 +70,7 @@ LC_ALL=C awk -v SHORT="${TTS_SHORT_FIRST:-45}" -v LONG="${TTS_LONG_SECOND:-70}" 
   { prev = $0; print }
 ' "$WORK/sent" > "$WORK/lines.new" && mv "$WORK/lines.new" "$WORK/lines" || { rm -f "$WORK/lines.new" "$WORK/soft"; cp "$WORK/sent" "$WORK/lines"; }
 N=$(wc -l < "$WORK/lines" | tr -d ' ')
-tlog "reply start sentences=$N voice=$VOICE lang=$LAN detect=$LANG_DET fr=$FR_N en=$EN_N strong=$FR_S pid=$$ work=${WORK##*/}"
+tlog "reply start sentences=$N voice=$VOICE lang=$LAN pid=$$ work=${WORK##*/}"
 tlog "split $(awk '{ printf "%ss%d=\"%.40s\"", (NR > 1 ? " | " : ""), NR, $0 }' "$WORK/lines")"
 
 # One synthesis job: koko, trim, publish s$1.wav. The feed loop below plays strictly in order, so jobs may finish out of order.

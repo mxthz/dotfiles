@@ -43,6 +43,7 @@ Kokoro text-to-speech for Claude Code: a Stop hook reads replies aloud (Voice ou
 - `sh -n` on POSIX scripts, `bash -n install.sh claude-voice/install.sh`.
 - `swiftc -typecheck claude-voice/src/KokoroBar.swift`. KokoroBar is built to a `.new` file, signed with `codesign -f -s - -i com.mxthz.KokoroBar` (default cdhash requirement, do not add `-r=`) and then moved over the binary; `claude-voice/install.sh` does this. Every rebuild drops the Accessibility grant: remove and re-add `~/.claude-pro/tts/bin/KokoroBar` in System Settings. Build C sources with `clang -Wall -Wextra -O2` (no warnings).
 - `plutil -lint` on plists and workflow files; `jq . claude-voice/settings-hooks.json`.
+- `sh claude-voice/tests/lexicon.sh` after changing `tts-lexicon.pl` or the sentence-splitting input in `tts-play.sh`.
 - `sh claude-voice/tests/reply-mode.sh` (and with `HOOK_SH=dash`) after changing the trailing /text and /voice markers, the injected context in `dictation-turn.sh` or the mode and text handling in `speak-reply.sh` (silent, scratch state only; `speak-reply.sh` runs from a scratch copy with recording `tts-start.sh` and `tts-log` stubs).
 - Dry-run the installer in a scratch HOME, never against the live one:
   `HOME=$(mktemp -d) CLAUDE_VOICE_SKIP_NET=1 CLAUDE_VOICE_SKIP_LAUNCHD=1 CLAUDE_VOICE_SKIP_SERVICES=1 bash claude-voice/install.sh`, run it twice and check the second run changes nothing.

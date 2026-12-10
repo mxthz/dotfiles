@@ -153,6 +153,6 @@ jq -n --arg h "$HEAD" --arg r '- Answer in one to four short sentences unless th
 - When you changed code, say what changed and why in words, and mention whether tests or the build passed.
 - Lead with the result. Skip preambles, recaps, and sign-offs.
 - If something failed or you need a decision, say so clearly and briefly.
-- Write numbers and abbreviations so they sound natural when spoken.
+- Write numbers with digits (85 tests, AP-1250, version 2.3); the voice reads them correctly. Spell out only symbols that would read badly.
 - Keep doing the engineering work as thoroughly as usual; only the final reply is short.' '{hookSpecificOutput:{hookEventName:"UserPromptSubmit",additionalContext:($h + " The mode applies to every reply until the next message from the user, including replies to agent or task notifications.\n\n" + $r)}}' 2>/dev/null
 exit 0

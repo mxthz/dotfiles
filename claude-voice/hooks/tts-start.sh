@@ -15,7 +15,7 @@ KOKO_BIN=${KOKO_BIN:-$TTS_DIR/bin/koko}
 export TTS_DIR KOKO_BIN
 [ -x "$KOKO_BIN" ] && [ -f "$TTS_DIR/kokoro-v1.0.int8.onnx" ] && [ -f "$TTS_DIR/voices-v1.0.bin" ] || exit 1
 
-# tts-voice names a Kokoro voice (am_eric, bm_george, ...). French replies switch to ff_siwis in tts-play.sh (override: tts-voice-fr).
+# tts-voice names a Kokoro voice (am_eric, bm_george, ...).
 VOICE=am_eric
 if [ -f "$CFG/tts-voice" ]; then
   PIN=$(head -n 1 "$CFG/tts-voice" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
