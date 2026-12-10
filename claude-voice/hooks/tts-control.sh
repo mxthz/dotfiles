@@ -10,7 +10,7 @@
 #   resume   paused: clears the flag and resumes the current player (SIGUSR2); if the mic hold is also on, only the pause is cleared
 #            and the state becomes held. held: ends the hold and ignores the processes recording now (their pids go to
 #            tts-queue/mic-override) until the mic goes idle, so an always-on mic (a call) cannot keep speech held; a process that
-#            starts recording later (dictation during the call) holds again until it has stopped
+#            starts recording later (dictation during the call) cuts the reply once it is playing (see the mic hold in tts-play.sh)
 #   toggle   paused or held -> resume, playing -> pause, idle -> replay
 #   stop     stop-speech.sh (stops everything, clears the queue, the pause flag and the mic hold flags mic-held and mic-override)
 #   replay   stops current speech, then speaks a tts-history entry again: the newest, or the one given as a 10-digit id or as

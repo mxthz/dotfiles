@@ -1,5 +1,6 @@
 #!/bin/sh
-# Stop hook: read Claude's final reply aloud when the Voice output style is active.
+# Stop hook: read Claude's final reply aloud when the Voice output style is active, the turn was dictated (flag from
+# dictation-turn.sh), or the model marked the reply as spoken on request; a reply marked as written is never spoken.
 # Always exits 0 and prints nothing to stdout.
 exec >/dev/null 2>&1
 
@@ -25,25 +26,50 @@ for f in "$CWD/.claude/settings.local.json" "$CWD/.claude/settings.json" "$USER_
   if [ -n "$s" ]; then STYLE=$s; break; fi
 done
 # A dictated turn (flag written by dictation-turn.sh) also speaks. The flag is not consumed: every Stop speaks, including
-# turns triggered by agent or task notifications (no UserPromptSubmit), until dictation-turn.sh removes it on a typed prompt.
+# turns triggered by agent or task notifications (no UserPromptSubmit), until dictation-turn.sh removes it on a typed prompt
+# or a reply marked as written arrives (below).
 FLAGS=${TTS_FLAG_DIR:-$CFG/tts-voice-turn}
 find "$FLAGS" -type f -mtime +1 -delete 2>/dev/null
 SID=$(printf '%s' "$INPUT" | jq -r '.session_id // empty' | tr -cd 'A-Za-z0-9_-')
 FLAG=
 if [ -n "$SID" ] && [ -f "$FLAGS/$SID" ]; then FLAG=1; fi
-if [ -z "$FLAG" ] && [ "$(printf '%s' "$STYLE" | tr '[:upper:]' '[:lower:]')" != "voice" ]; then exit 0; fi
+# Reply-mode marker the model puts first when the user asked for it (see dictation-turn.sh): U+2063 = written reply on a
+# dictated turn, U+2064 = spoken reply on a typed turn. Matched as UTF-8 bytes; a copy still in its sample brackets counts.
+# MPFX is what may come before it: whitespace, BOM, NBSP, NNBSP, zero-width chars, and the start of code, bold, a quote,
+# a heading or a list item.
+MPFX='(?:\s|\xef\xbb\xbf|\xc2\xa0|\xe2\x80[\x8b-\x8d\xaf]|\xe2\x81\xa0|`|\*\*|>|#+[ \t]|[-*+][ \t]|\d+[.)][ \t])*'
+MARK=$(printf '%s' "$MSG" | PFX=$MPFX LC_ALL=C perl -0777 -ne 'print /\A$ENV{PFX}\[?\xe2\x81([\xa3\xa4])/ ? ($1 eq "\xa3" ? "text" : "voice") : ""')
+log_mode() {  # action reason: the model's choice, in the dictation log and the playback log
+  DLOG=${TTS_DICTATION_LOG:-$CFG/tts/dictation-turn.log}
+  [ -w "$(dirname "$DLOG")" ] && printf '%s sid=%s reply=%s reason=%s\n' "${TTS_NOW:-$(date +%s)}" "$SID" "$1" "$2" >> "$DLOG"
+  TTSD=${TTS_DIR:-$CFG/tts}
+  [ -x "$TTSD/bin/tts-log" ] && "$TTSD/bin/tts-log" "${TTS_PLAYBACK_LOG:-$TTSD/playback.log}" stop-hook "reply $1 reason=$2 sid=$SID"
+}
+VSTYLE=
+[ "$(printf '%s' "$STYLE" | tr '[:upper:]' '[:lower:]')" = voice ] && VSTYLE=1
+if [ "$MARK" = text ]; then
+  # Dropping the flag keeps later replies of this turn (agent or task notifications) silent too. Under the Voice output style
+  # only this reply is skipped.
+  if [ -n "$FLAG" ] || [ -n "$VSTYLE" ]; then log_mode skip model-text; fi
+  rm -f "$FLAGS/$SID"
+  exit 0
+fi
+if [ -z "$FLAG" ] && [ -z "$VSTYLE" ]; then
+  [ "$MARK" = voice ] || exit 0
+  log_mode speak model-voice
+fi
 
-TEXT=$(printf '%s\n' "$MSG" | awk '
+TEXT=$(printf '%s\n' "$MSG" | PFX=$MPFX LC_ALL=C perl -0777 -pe 's/\A($ENV{PFX})(?:\[\xe2\x81[\xa3\xa4]\]?|\xe2\x81[\xa3\xa4])/$1/; s/\xe2\x81[\xa3\xa4]//g' | awk '
   /^[ \t]*(```|~~~)/ { fence = !fence; next }
   fence { next }
   { print }
 ' | sed -E \
   -e 's/`//g' \
   -e 's/!?\[([^]]*)\]\([^)]*\)/\1/g' \
-  -e 's/^[ \t]*#+[ \t]*//' \
-  -e 's/^[ \t]*([-*+]|[0-9]+[.)])[ \t]+//' \
+  -e 's/^[[:blank:]]*#+[[:blank:]]*//' \
+  -e 's/^[[:blank:]]*([-*+]|[0-9]+[.)])[[:blank:]]+//' \
   -e 's/[*_#|]//g' \
-  | tr '\n\t' '  ' | tr -s ' ' | sed -E 's/^ +//; s/ +$//' | cut -c1-1200)
+  | tr '\n\t' '  ' | tr -s ' ' | sed -E 's/^ +//; s/ +$//' | LC_ALL=en_US.UTF-8 cut -c1-1200)
 [ -n "$TEXT" ] || exit 0
 
 # History: last 10 spoken replies, newest has the highest counter. Each has a sidecar NNNNNNNNNN.json (time, project, title,

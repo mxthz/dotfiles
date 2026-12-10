@@ -1,5 +1,5 @@
 // Gapless wav player. Reads wav paths (one per line) from stdin, queues them on one AudioQueue, exits after EOF once all audio has played.
-// Usage: tts-player [-v VOLUME] [-l LOGFILE] [-i ID] [-p PAUSEFILE]... (starts paused when any PAUSEFILE exists, up to 4; SIGUSR1 pauses, SIGUSR2 resumes; the log gets timestamped lines for queued/done buffers, skipped files, AudioQueue errors and exit; same line format as tts-log). The first file fixes the format (PCM16 or float32); files of another format are skipped.
+// Usage: tts-player [-v VOLUME] [-l LOGFILE] [-i ID] [-s STARTEDFILE] [-p PAUSEFILE]... (STARTEDFILE is created once audio first starts while not paused; starts paused when any PAUSEFILE exists, up to 4; SIGUSR1 pauses, SIGUSR2 resumes; the log gets timestamped lines for queued/done buffers, skipped files, AudioQueue errors and exit; same line format as tts-log). The first file fixes the format (PCM16 or float32); files of another format are skipped.
 // Build: clang -O2 -o tts-player tts-player.c -framework AudioToolbox -framework CoreFoundation
 #include <AudioToolbox/AudioToolbox.h>
 #include <pthread.h>
@@ -78,6 +78,16 @@ static volatile int pending = 0;
 static pthread_mutex_t pmu = PTHREAD_MUTEX_INITIALIZER;
 static AudioQueueRef pq = NULL;
 static int paused = 0, started = 0;
+// tts-play.sh's mic hold tells a reply that has been audible (cut by the mic) from one held before any audio (resumed later).
+static const char *startedfile;
+static int marked;
+static void mark_started(void) {
+  if (marked || !startedfile) return;
+  marked = 1;
+  int fd = open(startedfile, O_WRONLY | O_CREAT, 0644);
+  if (fd >= 0) close(fd);
+  logev("started", startedfile);
+}
 static void do_pause(void) {
   pthread_mutex_lock(&pmu);
   if (!paused) {
@@ -93,6 +103,7 @@ static void do_resume(void) {
     paused = 0;
     // Before the first enqueue, or right after a drained restart, nothing is started yet: the feed loop starts the queue itself.
     OSStatus e = (pq && started) ? AudioQueueStart(pq, NULL) : 0;
+    if (pq && started && e == noErr) mark_started();
     logf_("resumed", "err=%d pending=%d", (int)e, pending);
   }
   pthread_mutex_unlock(&pmu);
@@ -129,6 +140,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[i], "-v") && i + 1 < argc) vol = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "-l") && i + 1 < argc) logpath = argv[++i];
     else if (!strcmp(argv[i], "-i") && i + 1 < argc) logid = argv[++i];
+    else if (!strcmp(argv[i], "-s") && i + 1 < argc) startedfile = argv[++i];
     else if (!strcmp(argv[i], "-p") && i + 1 < argc) { if (npause < 4) pausefiles[npause++] = argv[i + 1]; i++; }
   signal(SIGTERM, on_term); signal(SIGINT, on_term); signal(SIGHUP, on_term);
   signal(SIGPIPE, SIG_IGN);
@@ -190,6 +202,7 @@ int main(int argc, char **argv) {
       OSStatus se = paused ? 0 : AudioQueueStart(q, NULL);
       if (se != noErr) { logf_("error", "AudioQueueStart %d exit=2", (int)se); return 2; }
       started = 1;
+      if (!paused) mark_started();
     }
     pthread_mutex_unlock(&pmu);
   }

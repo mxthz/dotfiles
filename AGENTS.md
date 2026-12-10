@@ -27,7 +27,7 @@ Personal macOS dotfiles. The GitHub remote (`github`) is a public mirror, so eve
 - Opt-out: `SKIP_CLAUDE_VOICE=1`. A failure of the voice step only prints a message.
 
 ## claude-voice/
-Kokoro text-to-speech for Claude Code: a Stop hook reads replies aloud (Voice output style or dictated prompt), a UserPromptSubmit hook detects dictation, two macOS Services read a selection or stop speech. `README.md` has the details and manual steps.
+Kokoro text-to-speech for Claude Code: a Stop hook reads replies aloud (Voice output style, dictated prompt, or a reply the model marked as spoken on request), a UserPromptSubmit hook detects dictation and injects the reply-mode context, two macOS Services read a selection or stop speech. `README.md` has the details and manual steps.
 - Repo is the source of truth. `install.sh` there symlinks per file: `hooks/*` into `~/.claude-pro/hooks/`, `src/*.c` (and `src/KokoroBar.swift`) next to the binaries in `~/.claude-pro/tts/bin/`, `output-styles/Voice.md` into `~/.claude-pro` and `~/.claude` output-styles.
 - It replaces a real file with a link only if byte-identical to the repo copy, and never re-points a symlink that does not already point into the repo.
 - Copied or generated instead of linked: the two `.workflow` Services and the LaunchAgent plists (generated from `launchagent/*.template`, `@HOME@` filled in).
@@ -37,12 +37,13 @@ Kokoro text-to-speech for Claude Code: a Stop hook reads replies aloud (Voice ou
 - Hooks derive their state dir from `$0` (`~/.claude-pro`); they do not resolve symlinks. Keep it that way.
 - Edit hook scripts atomically: write a temp copy, then `mv` it over. Never edit in place: `sh` reads running scripts incrementally, and editing through a symlink in place has the same effect on a reply that is playing. In the repo, write to a temp file in the same directory and `mv`.
 - Tests must be silent and must not touch live speech: `TTS_PLAYER_VOL=0.0001`, scratch `TTS_DIR`, `TTS_PLAYBACK_LOG`, `TTS_HISTORY_DIR`, `TTS_FLAG_DIR`, `TTS_USER_SETTINGS`, `TTS_MIC_EVENTS`. The queue (`~/.claude-pro/tts-queue`) is not overridable and is shared with live playback, and `stop-speech.sh` stops all of it, so do not run it while a real reply may be speaking. `tts-control.sh` pause/resume/stop and the pause flag (`tts-queue/paused`) are live state too: tests must not touch them. A ticketed `tts-play.sh` test starts paused while the user has paused live playback.
-- Mic hold (README "Mic hold"): `tts-play.sh` runs `src/mic-watch` per reply and keeps the flag `tts-queue/mic-held` (and `mic-override` after a manual resume) under the queue lock, separate from `tts-queue/paused`. Those flags are live state too: tests use a fake `TTS_MIC_WATCH_BIN` and must not create them in the live queue. The old `mic-running` helper (source lost) is no longer used.
+- Mic hold (README "Mic hold"): `tts-play.sh` runs `src/mic-watch` per reply and keeps the flag `tts-queue/mic-held` (and `mic-override` after a manual resume) under the queue lock, separate from `tts-queue/paused`. A reply that is audible when the mic becomes busy (`tts-player -s` created `tts-work.*/started`) is cut: its own process group gets TERM (`end reason=mic-cut`); one that has not played yet is held. Those flags are live state too: tests use a fake `TTS_MIC_WATCH_BIN` and must not create them in the live queue. The old `mic-running` helper (source lost) is no longer used.
 
 ## Verifying changes
 - `sh -n` on POSIX scripts, `bash -n install.sh claude-voice/install.sh`.
 - `swiftc -typecheck claude-voice/src/KokoroBar.swift`. KokoroBar is built to a `.new` file, signed with `codesign -f -s - -i com.mxthz.KokoroBar` (default cdhash requirement, do not add `-r=`) and then moved over the binary; `claude-voice/install.sh` does this. Every rebuild drops the Accessibility grant: remove and re-add `~/.claude-pro/tts/bin/KokoroBar` in System Settings. Build C sources with `clang -Wall -Wextra -O2` (no warnings).
 - `plutil -lint` on plists and workflow files; `jq . claude-voice/settings-hooks.json`.
+- `sh claude-voice/tests/reply-mode.sh` (and with `HOOK_SH=dash`) after changing the trailing /text and /voice markers, the injected context in `dictation-turn.sh` or the mode and text handling in `speak-reply.sh` (silent, scratch state only; `speak-reply.sh` runs from a scratch copy with recording `tts-start.sh` and `tts-log` stubs).
 - Dry-run the installer in a scratch HOME, never against the live one:
   `HOME=$(mktemp -d) CLAUDE_VOICE_SKIP_NET=1 CLAUDE_VOICE_SKIP_LAUNCHD=1 CLAUDE_VOICE_SKIP_SERVICES=1 bash claude-voice/install.sh`, run it twice and check the second run changes nothing.
 - Other claude-voice opt-outs: `CLAUDE_VOICE_FORCE=1` rebuilds koko and re-downloads models.

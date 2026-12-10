@@ -1,20 +1,23 @@
 #!/bin/sh
 # UserPromptSubmit hook: when the prompt was dictated (mic recorded just before submit), flag the turn so
 # speak-reply.sh reads the reply aloud, and inject the spoken-style instructions; the flag lasts until the next typed prompt.
-# Never blocks, always exits 0; prints JSON additionalContext only for dictated or forced-voice turns.
+# The model decides the rest: a dictated turn's context tells it to start a reply the user asked to read (not hear) with an
+# invisible U+2063, a typed turn's context to start a reply the user asked to hear with U+2064; speak-reply.sh acts on them.
+# Never blocks, always exits 0; prints JSON additionalContext except for agent/task turns and forced-text prompts.
 
 # Dictated = THIS session's claude process (or a descendant) recorded from the mic (mic-log's event log) after this
 # session's previous prompt was submitted. Overrides for tests: TTS_MIC_EVENTS (event log), TTS_NOW (epoch s),
 # TTS_PS_FILE (synthetic `ps -axo pid=,ppid=,command=` output), TTS_SELF_PID (pid to start the parent walk from).
 DICTATION_MAX_AGE_S=${DICTATION_MAX_AGE_S:-600}     # look-back cap, also used when the session has no previous submit
 
-# Per-message overrides: a prompt ENDING with one of these (perl regex alternations, matched case-insensitively as whole
-# words after trailing whitespace and . ! , ? ; : are trimmed; optional "please" before or after) forces the reply mode
-# whatever the mic did. Last marker wins. Extend the lists here.
+# Per-message overrides: a prompt ENDING with /text or /voice (after trailing whitespace and . ! , ? ; : are trimmed) forces
+# the reply mode whatever the mic did; the last one wins. Requests in words ("read it aloud", "par écrit") are left to the
+# model, since a phrase list cannot tell "reply in text" from "why is there no way to reply in text".
 # A /voice at the START of a message is Claude Code's own /voice command and never reaches this hook as a prompt, so only
 # end-of-message markers are handled.
-TEXT_PHRASES=${TTS_TEXT_PHRASES:-'/text|(?:reply|respond|answer) in text'}
-VOICE_PHRASES=${TTS_VOICE_PHRASES:-'/voice|reply in voice|reply out loud|read it aloud'}
+# MARKERS strips every trailing marker (Recent context); the last one is $1. Only a marker at the start or after whitespace
+# counts, so a path ("open ~/voice", "src/text") is no marker.
+MARKERS='(?:(?<!\S)\/(text|voice)[\s.!,?;:]*)+\z'
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 CFG=$(dirname "$SCRIPT_DIR")
@@ -71,11 +74,9 @@ CWD=$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
 # one from the previous context file; speak-reply.sh refreshes it from the transcript when it writes the history sidecar.
 TITLE=
 [ -r "$FLAGS/$SID.ctx" ] && TITLE=$(jq -r '.title // ""' "$FLAGS/$SID.ctx" 2>/dev/null)
-CTX=$(printf '%s' "$PROMPT" | TP=$TEXT_PHRASES VP=$VOICE_PHRASES perl -0777 -MEncode -e '
-  my $t = decode("UTF-8", scalar <STDIN>);
-  my $re = qr/(?<![\w\/])(?:please[\s,]+)?(?:$ENV{TP}|$ENV{VP})(?:[\s,]+please)?\z/i;
-  $t =~ s/[\s.!,?;:]+\z//;
-  while ($t =~ s/$re//) { $t =~ s/[\s.!,?;:]+\z// }
+CTX=$(printf '%s' "$PROMPT" | RE=$MARKERS perl -0777 -MEncode -e '
+  my $t = decode("UTF-8", scalar(<STDIN>) // "");
+  $t =~ s/[\s.!,?;:]+\z//; $t =~ s/$ENV{RE}//i; $t =~ s/[\s.!,?;:]+\z//;
   $t =~ s/\s+/ /g; $t =~ s/^ //;
   binmode STDOUT, ":utf8"; print substr($t, 0, 120);' 2>/dev/null)
 jq -n -c --arg prompt "$CTX" --arg project "${CWD%/}" --arg title "$TITLE" --argjson now "$NOW" \
@@ -86,12 +87,7 @@ DICTATED=
 MATCH=none
 CPID=
 # Forced mode (text|voice) from an end-of-prompt marker; skips mic detection.
-FORCE=$(printf '%s' "$PROMPT" | TP=$TEXT_PHRASES VP=$VOICE_PHRASES perl -0777 -e '
-  my $t = <STDIN>; $t =~ s/[\s.!,?;:]+\z//;
-  my ($tp, $vp) = ($ENV{TP}, $ENV{VP});
-  my $re = sub { my $p = shift; qr/(?<![\w\/])(?:please[\s,]+)?(?:$p)(?:[\s,]+please)?\z/i };
-  my ($mt, $mv) = ($t =~ $re->($tp) ? $-[0] : -1, $t =~ $re->($vp) ? $-[0] : -1);
-  print $mt > $mv ? "text" : $mv > $mt ? "voice" : "";' 2>/dev/null)
+FORCE=$(printf '%s' "$PROMPT" | RE=$MARKERS perl -0777 -ne 'print lc $1 if /$ENV{RE}/i' 2>/dev/null)
 # Candidate start events since the previous submit; the parent walk only runs when there are any.
 CAND=
 [ -z "$FORCE" ] && [ -r "$EVENTS" ] && CAND=$(tail -n 400 "$EVENTS" | awk -v s="$SINCE" -v n="$NOW" '$2 == "start" && $1 / 1000 > s && $1 / 1000 <= n + 5')
@@ -131,16 +127,26 @@ if [ -w "$(dirname "$DLOG")" ]; then
   printf '%s sid=%s claude=%s since=%s match=%s\n' "$NOW" "$SID" "${CPID:--}" "$SINCE" "$MATCH" >> "$DLOG" 2>/dev/null
 fi
 
+# U+2063 / U+2064 as octal UTF-8 bytes: typed literally they would be invisible in this file. The model copies them from the
+# bracketed sample; speak-reply.sh matches the same bytes.
+MTEXT=$(printf '\342\201\243'); MVOICE=$(printf '\342\201\244')
 if [ -z "$DICTATED" ]; then
   rm -f "$FLAGS/$SID" 2>/dev/null
+  [ "$FORCE" = text ] && exit 0
+  C="Only if this message explicitly asks, in any language, to hear the reply (\"read it aloud\", \"say it out loud\", \"read it to me\", \"dis-le à voix haute\"): make the invisible character U+2064 (between these brackets: [$MVOICE]) the first character of your final message this turn (the text after your last tool call), without the brackets, and write that message as one to four short spoken sentences of plain text without markdown. Otherwise ignore this note; it applies to this message only."
+  jq -n -c --arg c "$C" '{hookSpecificOutput:{hookEventName:"UserPromptSubmit",additionalContext:$c}}' 2>/dev/null
   exit 0
 fi
 
 mkdir -p "$FLAGS" 2>/dev/null && : > "$FLAGS/$SID"
 
-jq -n --arg c 'This prompt was dictated by voice, and your reply to it will be read aloud by a text-to-speech voice, so write the way you would speak to a colleague. Voice mode applies to every reply until the next message from the user, including replies to agent or task notifications. A trailing /voice, or a spoken phrase like "reply in voice" or "read it aloud", is a mode marker, not part of the request.
-
-- Answer in one to four short sentences unless the user explicitly asks for more detail.
+# A trailing /voice already settled the mode, so only an undecided dictated prompt may turn into a text reply.
+if [ "$FORCE" = voice ]; then
+  HEAD='This prompt ends with /voice, a mode marker that is not part of the request: your reply will be read aloud by a text-to-speech voice, so write the way you would speak to a colleague and follow the rules below.'
+else
+  HEAD="This prompt was dictated by voice. First decide the reply mode. If the user asks, in any wording or language, for a written reply or for the reply not to be read aloud (\"in writing\", \"as text\", \"I'd rather read it\", \"don't read it out\", \"par écrit\", \"ne la lis pas\"), write a normal reply with your usual formatting and make the invisible character U+2063 (between these brackets: [$MTEXT]) the first character of your final message this turn (the text after your last tool call), without the brackets: that marker keeps it from being spoken. Otherwise your reply will be read aloud by a text-to-speech voice, so write the way you would speak to a colleague and follow the rules below."
+fi
+jq -n --arg h "$HEAD" --arg r '- Answer in one to four short sentences unless the user explicitly asks for more detail.
 - Plain text only. No markdown, no headings, no bold or italics, no code blocks, no tables, no bullet or numbered lists, no emojis, no links.
 - If you need to list things, put them in a flowing sentence ("first, then, finally").
 - Never read out file paths, commands, hashes, or code character by character. Refer to files by their plain name ("the settings file", "the user service") and describe what code does in words.
@@ -148,5 +154,5 @@ jq -n --arg c 'This prompt was dictated by voice, and your reply to it will be r
 - Lead with the result. Skip preambles, recaps, and sign-offs.
 - If something failed or you need a decision, say so clearly and briefly.
 - Write numbers and abbreviations so they sound natural when spoken.
-- Keep doing the engineering work as thoroughly as usual; only the final reply is short.' '{hookSpecificOutput:{hookEventName:"UserPromptSubmit",additionalContext:$c}}' 2>/dev/null
+- Keep doing the engineering work as thoroughly as usual; only the final reply is short.' '{hookSpecificOutput:{hookEventName:"UserPromptSubmit",additionalContext:($h + " The mode applies to every reply until the next message from the user, including replies to agent or task notifications.\n\n" + $r)}}' 2>/dev/null
 exit 0

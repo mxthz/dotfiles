@@ -20,7 +20,7 @@ kill_group() {
   LEAD=$(ps -p "$1" -o pgid= 2>/dev/null | tr -d ' ')
   case $CMD in
     *tts-play.sh*|*/koko\ *|*/tts-player*|*/afplay\ *)
-      [ "$LEAD" = "$1" ] && { tlog "TERM process group $1"; kill -TERM -- "-$1"; }
+      [ "$LEAD" = "$1" ] && { tlog "TERM process group $1"; kill -s TERM -- "-$1"; }
       ;;
   esac
 }

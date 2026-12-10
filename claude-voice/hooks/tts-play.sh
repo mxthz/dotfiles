@@ -31,7 +31,7 @@ export PIPER_ESPEAKNG_DATA_DIRECTORY=$TTS
 kill_mic() { _m=$(cat "$WORK/mic.pid" 2>/dev/null); [ -n "$_m" ] && kill "$_m" 2>/dev/null; return 0; }
 # The mic watcher goes first, so it cannot act once the ticket is gone and the next reply has taken its turn.
 cleanup() { [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null; kill_mic; rm -rf "$WORK"; [ -n "$TICKET" ] && rm -f "$TICKET"; return 0; }
-trap 'ENDED=1; tlog "end reason=TERM (stop-speech or kill)"; cleanup; exit 0' TERM
+trap 'ENDED=1; C_=; [ -e "$WORK/cut" ] && C_=1; if [ -n "$C_" ]; then tlog "end reason=mic-cut"; else tlog "end reason=TERM (stop-speech or kill)"; fi; cleanup; [ -n "$C_" ] && tts_unlock; exit 0' TERM
 trap 'ENDED=1; tlog "end reason=INT"; cleanup; exit 0' INT
 trap 'ENDED=1; tlog "end reason=HUP"; cleanup; exit 0' HUP
 trap 'RC=$?; sid_touch; kill_ann; [ -z "$ENDED" ] && tlog "end reason=exit-trap rc=$RC"; cleanup; [ -n "$PLAYPID" ] && kill "$PLAYPID" 2>/dev/null' EXIT
@@ -179,10 +179,12 @@ if [ -n "$TICKET" ]; then
   tlog "turn reached"
 fi
 
-# Mic hold: while any process records from a microphone (mic-watch), this reply's player is paused, and the replies queued behind it wait.
-# Playback resumes TTS_MIC_GRACE_MS (default 1200) after the mic goes idle, unless the user paused by hand (PAUSEFILE wins).
+# Mic hold: while any process records from a microphone (mic-watch), the replies queued behind this one wait. This reply is cut (dropped, it
+# stays in tts-history) when the mic becomes busy while it is audible: the player created $WORK/started, and it is neither paused by hand
+# nor already held. Otherwise (its turn came while the mic was busy, or it is paused by hand) its player is paused and it resumes
+# TTS_MIC_GRACE_MS (default 1200) after the mic goes idle, unless the user paused by hand (PAUSEFILE wins).
 # MICHOLD (content: the recording pids) is written before the player is signalled and is passed to it with -p, so a player still launching starts held.
-# MICOVR holds the pids that were recording when the user resumed by hand during a hold: while every recorder is one of them the mic is ignored; a new recorder holds again, and once the set is back inside the override (mic-watch reports a shrink only after the grace) playback resumes. Idle drops it.
+# MICOVR holds the pids that were recording when the user resumed by hand during a hold: while every recorder is one of them the mic is ignored; a new recorder cuts the reply if it is playing (or holds it otherwise), and once the set is back inside the override (mic-watch reports a shrink only after the grace) playback resumes. Idle drops it.
 # Off with TTS_MIC_HOLD=0 or the file tts-mic-hold-off; a file created mid-reply releases the hold and stops the watcher at the next mic event. Needs tts-player: the afplay fallback cannot be held.
 # mic-watch writes to a FIFO so the traps can kill it by pid ($WORK/mic.pid); it also exits once this script's pid is gone (-w), even after kill -9.
 # Every event first checks that this script still runs: a watcher outliving its reply must not touch the next reply's flags.
@@ -213,9 +215,26 @@ if [ -n "$TICKET" ] && [ -x "$MICBIN" ] && [ -x "$PLAYER" ] && [ "${TTS_MIC_HOLD
       PP=; return 1
     }
     gone() { tlog "mic hold: no tts-player (fallback or died), watcher stops"; tts_lock; alive && rm -f "$MICHOLD"; tts_unlock; exit 0; }
-    # The main script waits (up to 300 ms) for the first event before it launches the player.
+    # The main script waits (up to 1 s, less as soon as the first event is handled) before it launches the player.
     first() { [ -n "$READY" ] || { : > "$WORK/mic.ready"; READY=1; }; }
     READY=
+    # Ends this reply only: TERM to its own process group (tts-start.sh makes this script the group leader), whose trap removes the work
+    # dir and the ticket, so the next reply takes its turn (held by MICHOLD, written just before). Other replies are not touched.
+    # Called with the queue lock held; the TERM trap releases it once the ticket is gone, so a Resume in between cannot turn the
+    # next reply's hold into an override. Without the group (or if its kill fails), the known pids are killed instead: the player
+    # (player.pid), mic-watch (mic.pid) and every descendant of this script (producer, koko, trimmer, announcement job, this watcher),
+    # then this script. One external kill sends them all, so signalling this watcher does not stop the list halfway.
+    descendants() { for _d in $(pgrep -P "$1" 2>/dev/null); do echo "$_d"; descendants "$_d"; done; }
+    cut() {
+      tlog "mic busy pids=$1 while playing: reply cut (dropped, still in history)"
+      : > "$WORK/cut"
+      [ "$(ps -o pgid= -p "$MAIN" 2>/dev/null | tr -d ' ')" = "$MAIN" ] && kill -s TERM -- "-$MAIN" 2>/dev/null && exit 0
+      tlog "mic cut: process group kill failed, killing the reply's processes"
+      _k=
+      for _f in player.pid mic.pid; do case $(cat "$WORK/$_f" 2>/dev/null) in ''|*[!0-9]*) ;; *) _k="$_k $(cat "$WORK/$_f")" ;; esac; done
+      /bin/kill -s TERM $_k $(descendants "$MAIN") "$MAIN" 2>/dev/null
+      exit 0
+    }
     # release KEEP LABEL: ends a hold; the override is dropped unless KEEP is "keep". The player is resumed whenever it is not paused by
     # hand, even if the flag was lost (a resume of a player that is not paused is ignored).
     release() {
@@ -240,12 +259,18 @@ if [ -n "$TICKET" ] && [ -x "$MICBIN" ] && [ -x "$PLAYER" ] && [ "${TTS_MIC_HOLD
         busy)
           # With an override, hold only while some recorder is not in it; a set back inside it (after the shrink grace) releases.
           tts_lock; alive || { tts_unlock; exit 0; }
-          H=1
+          H=1; CUT=
           if [ -e "$MICOVR" ]; then
             OV=$(cat "$MICOVR" 2>/dev/null); H=
             for p in $(printf '%s' "$pids" | tr ',' ' '); do case ",$OV," in *",$p,"*) ;; *) H=1 ;; esac; done
           fi
-          [ -n "$H" ] && printf '%s\n' "$pids" > "$MICHOLD"
+          if [ -n "$H" ]; then
+            # Never on the first event: a player launched before mic-watch's first line (slow start) may already be audible, but the
+            # mic was busy when this reply's turn came, so it is held, not cut.
+            [ -n "$READY" ] && [ -e "$WORK/started" ] && [ ! -e "$PAUSEFILE" ] && [ ! -e "$MICHOLD" ] && CUT=1
+            printf '%s\n' "$pids" > "$MICHOLD"
+          fi
+          [ -n "$CUT" ] && cut "$pids"
           tts_unlock
           if [ -z "$H" ]; then
             release keep "busy pids=$pids (inside the override)"
@@ -285,8 +310,8 @@ if [ -x "$PLAYER" ] && mkfifo "$WORK/fifo" 2>/dev/null; then
   exec 3<>"$WORK/fifo"
   # Paused queue or mic hold: the player starts paused when either flag file exists (-p), checked after it has blocked SIGUSR1/2. Until then the signals are ignored (inherited across exec) so an early one does not kill it; such a signal is lost, but pause, resume and the mic watcher change the flag file before signalling, so the file check covers it.
   PFLAG=; [ -n "$TICKET" ] && PFLAG=$PAUSEFILE
-  if [ -n "$HOLDFLAG" ]; then _w=0; while [ ! -e "$WORK/mic.ready" ] && [ "$_w" -lt 6 ]; do sleep 0.05; _w=$((_w+1)); done; fi
-  ( trap '' USR1 USR2; exec 3>&-; exec "$PLAYER" ${PFLAG:+-p "$PFLAG"} ${HOLDFLAG:+-p "$HOLDFLAG"} ${TTS_PLAYER_VOL:+-v "$TTS_PLAYER_VOL"} -l "$PLOG" -i "$RID" < "$WORK/fifo" ) &
+  if [ -n "$HOLDFLAG" ]; then _w=0; while [ ! -e "$WORK/mic.ready" ] && [ "$_w" -lt 20 ]; do sleep 0.05; _w=$((_w+1)); done; fi
+  ( trap '' USR1 USR2; exec 3>&-; exec "$PLAYER" ${PFLAG:+-p "$PFLAG"} ${HOLDFLAG:+-p "$HOLDFLAG" -s "$WORK/started"} ${TTS_PLAYER_VOL:+-v "$TTS_PLAYER_VOL"} -l "$PLOG" -i "$RID" < "$WORK/fifo" ) &
   PLAYPID=$!
   printf '%s\n' "$PLAYPID" > "$WORK/player.pid" 2>/dev/null
   tlog "player launched pid=$PLAYPID"
